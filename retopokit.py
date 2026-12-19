@@ -23,6 +23,7 @@ RetopoKit for Maya  v0.1
 from __future__ import division, print_function
 
 import math
+import os
 import re
 
 try:
@@ -40,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -670,6 +671,72 @@ def ref_plane_layout(img_w, img_h, bounds, height, center_h, base_y, flip=False)
     return pw, ph, center_h - off, cy
 
 
+SCAN_SKIP = set(n.lower() for n in (
+    "AppData", "Application Data", "Library", "Windows", "Program Files", "Program Files (x86)",
+    "ProgramData", "node_modules", "__pycache__", "site-packages", "System Volume Information",
+    "Recovery", "PerfLogs", "Applications", "System", "usr", "bin", "proc", "dev", "tmp", "var",
+    "Autodesk", "cache", "Caches", "Temp"))
+
+
+def find_maya_projects(roots, max_depth=5, should_stop=None, on_found=None, time_limit=25.0):
+    """在 roots 底下找 Maya 專案（含 workspace.mel 的資料夾）。
+    roots：[(路徑, 最深幾層)] 或路徑列表。找到專案就不再往它裡面找。回傳專案路徑列表。"""
+    import os
+    import time
+    t0 = time.time()
+    found = []
+    seen = set()
+    queue = []
+    for r in roots:
+        path, depth = (r if isinstance(r, tuple) else (r, max_depth))
+        if path and os.path.isdir(path):
+            queue.append((os.path.abspath(path), 0, depth))
+    while queue:
+        if (should_stop and should_stop()) or time.time() - t0 > time_limit:
+            break
+        path, d, limit = queue.pop(0)
+        key = os.path.normcase(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(os.path.join(path, "workspace.mel")):
+            found.append(path)
+            if on_found:
+                on_found(path)
+            continue
+        if d >= limit:
+            continue
+        try:
+            entries = list(os.scandir(path))
+        except Exception:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except Exception:
+                continue
+            n = e.name
+            if n.startswith(".") or n.startswith("$") or n.lower() in SCAN_SKIP:
+                continue
+            queue.append((e.path, d + 1, limit))
+    return found
+
+
+def read_sourceimages_rule(project_root):
+    """從 workspace.mel 讀 sourceImages 規則，沒有就用 sourceimages。"""
+    import os
+    try:
+        with open(os.path.join(project_root, "workspace.mel"), encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        m = re.search(r'workspace\s+-fr\s+"sourceImages"\s+"([^"]*)"', txt)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return "sourceimages"
+
+
 def straighten_uvs(pos):
     """把一串 UV 對齊成一條水平或垂直的直線（依範圍較大的方向）。"""
     if len(pos) < 2:
@@ -838,6 +905,7 @@ class _State(object):
         self.stroke = []
         self.checker_restore = {}
         self.sil_restore = {}
+        self.ref_project = None   # 三視圖圖片要放的專案（None = Maya 目前專案）
 
 
 STATE = _State()
@@ -1600,14 +1668,64 @@ SIL_MAT = "retopoKit_silhouette_MAT"
 
 
 def project_info():
-    """回傳 (專案根目錄, sourceimages 路徑, 是不是預設專案)。"""
+    """回傳 (圖片要放的專案根目錄, sourceimages 路徑, 是不是預設專案)。
+    有在「選擇專案」挑過就用那個，不然用 Maya 目前專案。"""
     import os
-    root = cmds.workspace(q=True, rootDirectory=True)
-    rule = cmds.workspace(fileRuleEntry="sourceImages") or "sourceimages"
-    path = cmds.workspace(expandName=rule)
+    root = STATE.ref_project or cmds.workspace(q=True, rootDirectory=True)
+    rule = read_sourceimages_rule(root)
+    path = rule if os.path.isabs(rule) else os.path.join(root, rule)
     norm = os.path.normpath(root).replace("\\", "/").lower().rstrip("/")
     is_default = norm.endswith("/projects/default")
-    return root, path, is_default
+    return root, os.path.normpath(path), is_default
+
+
+def maya_scan_roots():
+    """要掃描的位置：最近用過的專案、Maya 專案資料夾、使用者資料夾、其他磁碟。"""
+    import os
+    import string
+    roots = []
+    try:
+        for p in cmds.optionVar(q="RecentProjectsList") or []:
+            roots.append((p, 0))
+    except Exception:
+        pass
+    try:
+        cur = cmds.workspace(q=True, rootDirectory=True)
+        roots.append((cur, 0))
+        roots.append((os.path.dirname(os.path.normpath(cur)), 1))
+    except Exception:
+        pass
+    try:
+        roots.append((cmds.internalVar(userWorkspaceDir=True), 2))
+    except Exception:
+        pass
+    roots.append((os.path.expanduser("~"), 5))
+    if os.name == "nt":
+        for L in string.ascii_uppercase:
+            if L == "C":
+                continue
+            d = "%s:\\" % L
+            if os.path.isdir(d):
+                roots.append((d, 4))
+    else:
+        for d in ("/Volumes", "/mnt", "/media"):
+            if os.path.isdir(d):
+                roots.append((d, 4))
+    return roots
+
+
+def set_ref_project(path, set_maya=True):
+    STATE.ref_project = path
+    if set_maya:
+        try:
+            mel.eval('setProject "%s"' % path.replace("\\", "/"))
+        except Exception:
+            try:
+                cmds.workspace(path, openWorkspace=True)
+            except Exception as e:
+                _warn(u"設定 Maya 專案失敗：%s（圖片還是會放到這個專案）" % e)
+    _info(u"圖片會放到：%s" % path)
+    _notify("project")
 
 
 def copy_to_sourceimages(src):
@@ -2987,6 +3105,137 @@ if QtWidgets is not None:
         g.setColumnStretch(2, 1)
         return w
 
+    class ProjectPicker(QtWidgets.QDialog):
+        """掃描電腦裡的 Maya 專案，讓使用者挑一個。"""
+
+        def __init__(self, parent=None):
+            super(ProjectPicker, self).__init__(parent)
+            self.setWindowTitle(u"選擇 Maya 專案")
+            self.setStyleSheet(QSS + "QDialog { background: %s; } QListWidget { background: %s; border: 1px solid %s; border-radius: 4px; } QListWidget::item { padding: 6px; } QListWidget::item:selected { background: %s; }" % (C_BG, C_SURFACE, C_LINE, C_ACCENT_DIM))
+            self.resize(520, 460)
+            self.result_path = None
+            self._found = []
+            self._pending = []
+            self._stop = False
+            self._done = False
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(16, 16, 16, 16)
+            lay.setSpacing(8)
+            lay.addWidget(_label(u"原畫要放到哪個專案的 sourceimages？", "rkTitle"))
+            self.lbl = _label(u"掃描中…", "rkHint", wrap=True)
+            lay.addWidget(self.lbl)
+            self.search = QtWidgets.QLineEdit()
+            self.search.setPlaceholderText(u"篩選")
+            self.search.setStyleSheet("background: %s; border: 1px solid %s; border-radius: 4px; padding: 5px 8px;" % (C_SURFACE, C_LINE))
+            self.search.textChanged.connect(self._filter)
+            lay.addWidget(self.search)
+            self.list = QtWidgets.QListWidget()
+            self.list.itemDoubleClicked.connect(lambda *_: self._accept())
+            lay.addWidget(self.list, 1)
+            b_add = QtWidgets.QPushButton(u"再掃描一個資料夾…")
+            b_add.clicked.connect(self._scan_more)
+            b_other = QtWidgets.QPushButton(u"直接選資料夾…")
+            b_other.setToolTip(u"清單裡沒有的話，直接指定一個專案資料夾")
+            b_other.clicked.connect(self._pick_other)
+            lay.addWidget(_hrow(b_add, b_other, "stretch"))
+            self.chk_set = QtWidgets.QCheckBox(u"同時把 Maya 目前專案設成這個（Set Project）")
+            self.chk_set.setChecked(True)
+            lay.addWidget(self.chk_set)
+            ok = QtWidgets.QPushButton(u"使用這個專案")
+            ok.setObjectName("rkPrimary")
+            ok.clicked.connect(self._accept)
+            cancel = QtWidgets.QPushButton(u"取消")
+            cancel.clicked.connect(self.reject)
+            lay.addWidget(_hrow("stretch", cancel, ok))
+            try:
+                self._current = os.path.normcase(os.path.normpath(cmds.workspace(q=True, rootDirectory=True)))
+            except Exception:
+                self._current = ""
+            self._timer = QtCore.QTimer(self)
+            self._timer.timeout.connect(self._drain)
+            self._timer.start(150)
+            self._start_scan(maya_scan_roots() if IN_MAYA else [])
+
+        def _start_scan(self, roots):
+            import threading
+            self._done = False
+            self.lbl.setText(u"掃描中…（會找含 workspace.mel 的資料夾，最多約 25 秒）")
+
+            def work():
+                find_maya_projects(roots, should_stop=lambda: self._stop,
+                                   on_found=lambda p: self._pending.append(p))
+                self._done = True
+            t = threading.Thread(target=work)
+            t.daemon = True
+            t.start()
+
+        def _drain(self):
+            while self._pending:
+                self._add(self._pending.pop(0))
+            n = len(self._found)
+            if self._done:
+                self.lbl.setText(u"找到 %d 個 Maya 專案。選一個，或用下面的按鈕找其他位置" % n if n
+                                 else u"沒找到 Maya 專案。用「直接選資料夾」指定一個")
+            else:
+                self.lbl.setText(u"掃描中…已找到 %d 個" % n)
+
+        def _add(self, path):
+            import time
+            key = os.path.normcase(os.path.normpath(path))
+            if key in [os.path.normcase(os.path.normpath(p)) for p in self._found]:
+                return
+            self._found.append(path)
+            try:
+                mt = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+            except Exception:
+                mt = ""
+            name = os.path.basename(os.path.normpath(path)) or path
+            tag = u"　（Maya 目前專案）" if key == self._current else u""
+            item = QtWidgets.QListWidgetItem(u"%s%s\n%s%s" % (name, tag, path, (u"　·　" + mt) if mt else u""))
+            item.setData(QtCore.Qt.UserRole, path)
+            self.list.addItem(item)
+            if key == self._current and not self.list.currentItem():
+                self.list.setCurrentItem(item)
+            self._filter(self.search.text())
+
+        def _filter(self, text):
+            t = (text or "").lower()
+            for i in range(self.list.count()):
+                it = self.list.item(i)
+                it.setHidden(bool(t) and t not in it.text().lower())
+
+        def _scan_more(self):
+            d = QtWidgets.QFileDialog.getExistingDirectory(self, u"選要掃描的資料夾")
+            if d:
+                self._start_scan([(d, 6)])
+
+        def _pick_other(self):
+            d = QtWidgets.QFileDialog.getExistingDirectory(self, u"選專案資料夾")
+            if not d:
+                return
+            if not os.path.isfile(os.path.join(d, "workspace.mel")):
+                ans = QtWidgets.QMessageBox.question(
+                    self, u"不是 Maya 專案", u"這個資料夾沒有 workspace.mel。\n還是要把圖片放到它的 sourceimages 嗎？")
+                if ans != QtWidgets.QMessageBox.Yes:
+                    return
+            self.result_path = d
+            self._finish()
+
+        def _accept(self):
+            it = self.list.currentItem()
+            if not it:
+                return
+            self.result_path = it.data(QtCore.Qt.UserRole)
+            self._finish()
+
+        def _finish(self):
+            self._stop = True
+            self.accept()
+
+        def reject(self):
+            self._stop = True
+            super(ProjectPicker, self).reject()
+
     class RetopoKitWindow(QtWidgets.QWidget):
 
         def __init__(self, parent=None):
@@ -3053,10 +3302,13 @@ if QtWidgets is not None:
             w, lay = self._page()
             lay.addWidget(_label(u"專案", "rkSection"))
             self.lbl_proj = _label(u"", "rkHint", wrap=True)
+            b_proj = QtWidgets.QPushButton(u"選擇專案…")
+            b_proj.setToolTip(u"掃描電腦裡的 Maya 專案，挑一個放原畫")
+            b_proj.clicked.connect(lambda *_: self._choose_project())
             b_dir = QtWidgets.QPushButton(u"開啟 sourceimages")
             b_dir.clicked.connect(self._open_sourceimages)
             lay.addWidget(self.lbl_proj)
-            lay.addWidget(_hrow(b_dir, "stretch"))
+            lay.addWidget(_hrow(b_proj, b_dir, "stretch"))
 
             lay.addSpacing(8)
             lay.addWidget(_label(u"原畫", "rkSection"))
@@ -3149,7 +3401,20 @@ if QtWidgets is not None:
             self.ref_slots[view] = (thumb, name)
             return card
 
+        def _choose_project(self):
+            dlg = ProjectPicker(self)
+            if dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec():
+                if dlg.result_path:
+                    set_ref_project(dlg.result_path, dlg.chk_set.isChecked())
+                    self.refresh_ref()
+                    return True
+            return False
+
         def _pick_ref(self, view):
+            if IN_MAYA and STATE.ref_project is None:
+                # 這次開 Maya 還沒選過專案：先跳出專案清單
+                if not self._choose_project():
+                    return
             start = ""
             if IN_MAYA:
                 try:
@@ -3186,9 +3451,10 @@ if QtWidgets is not None:
             import os
             try:
                 root, src, is_default = project_info()
-                txt = u"%s\n圖片放在：%s" % (root, src)
-                if is_default:
-                    txt += u"\n目前是 Maya 預設專案。建議先用 File > Set Project 設定你的專案，圖片才會跟著專案走"
+                if STATE.ref_project is None:
+                    txt = u"還沒選專案。選圖時會先跳出專案清單讓你挑\n（Maya 目前專案：%s）" % root
+                else:
+                    txt = u"%s\n圖片放在：%s" % (root, src)
                 self.lbl_proj.setText(txt)
             except Exception:
                 pass
@@ -3467,6 +3733,8 @@ if QtWidgets is not None:
                 self.status.setText(msg)
             elif kind == "uv":
                 self._uv_timer.start(120)
+            elif kind == "project":
+                self.refresh_ref()
 
         def refresh_status(self):
             s = STATE.surface
