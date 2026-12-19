@@ -1,4 +1,4 @@
-# RetopoKit for Maya v0.4
+# RetopoKit for Maya v0.5
 
 仿 Blender RetopoFlow 的 Maya 重拓樸工具。需要 Maya 2022 以上（Windows／Mac／Linux 都可以）。
 
@@ -80,3 +80,7 @@ retopokit.show()
 - 不想自動檢查：在視窗最下面「更新」區塊取消勾選。
 - 手動檢查：按「立即檢查更新」。
 - 新版下載後會先檢查語法和版本號，有問題就不會安裝，避免把壞掉的檔案裝進去。
+
+## 授權
+
+介面圖示來自 [Master Icons](https://github.com/master-co/icons)（MIT），其中幾個是 Master 參考 Lucide（ISC）和 Tabler Icons（MIT）重畫的。完整授權文字在 `THIRD_PARTY_NOTICES.txt`，也附在 `retopokit.py` 檔案最後。
