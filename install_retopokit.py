@@ -87,3 +87,8 @@ def install():
 
 def onMayaDroppedPythonFile(*args):
     install()
+
+
+# 用 Script Editor 的 File > Source Script 執行時也會安裝（拖曳安裝走上面的 onMayaDroppedPythonFile）
+if __name__ == "__main__":
+    install()
