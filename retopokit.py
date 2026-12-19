@@ -40,7 +40,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -69,6 +69,7 @@ SETTINGS = {
     "uv_pad_px": 8,         # UV 島間距（像素）
     "uv_seam_split": 0.5,   # 自動切縫碎度 0~1
     "checker_repeat": 16,   # 棋盤格格數
+    "uv_equal": True,       # 方正化時邊界點等距
 }
 
 
@@ -381,6 +382,172 @@ def relax_positions(positions, neighbors, ids, fixed, iterations, strength, snap
             new[i] = p
         cur.update(new)
     return cur
+
+
+# ---------------------------------------------------------------------------
+# UV 整理演算法（不依賴 Maya）
+# ---------------------------------------------------------------------------
+def uv_edges_from_faces(faces):
+    """faces：每個面的 UV 索引列表。回傳 {(a,b): 使用次數}（a<b）。"""
+    count = {}
+    for f in faces:
+        n = len(f)
+        for i in range(n):
+            a, b = f[i], f[(i + 1) % n]
+            if a == b:
+                continue
+            k = (a, b) if a < b else (b, a)
+            count[k] = count.get(k, 0) + 1
+    return count
+
+
+def boundary_loops(faces):
+    """回傳 UV 邊界的閉合環（每個環是 UV 索引列表）。"""
+    edges = uv_edges_from_faces(faces)
+    bnd = [k for k, c in edges.items() if c == 1]
+    chains = chain_segments(bnd)
+    return [c for c, closed in chains if closed]
+
+
+def _signed_area(loop, pos):
+    a = 0.0
+    n = len(loop)
+    for i in range(n):
+        u1, v1 = pos[loop[i]]
+        u2, v2 = pos[loop[(i + 1) % n]]
+        a += u1 * v2 - u2 * v1
+    return a * 0.5
+
+
+def find_corners(loop, pos, faces, strict=False):
+    """找出四個角：優先用「只屬於一個面」的邊界點（四邊面網格的角），不然用轉角最大的四點。"""
+    face_count = {}
+    for f in faces:
+        for i in set(f):
+            face_count[i] = face_count.get(i, 0) + 1
+    ones = [i for i, uv in enumerate(loop) if face_count.get(uv, 0) == 1]
+    if len(ones) == 4:
+        return ones
+    if strict:
+        return None
+    n = len(loop)
+    turns = []
+    for i in range(n):
+        p0 = pos[loop[i - 1]]
+        p1 = pos[loop[i]]
+        p2 = pos[loop[(i + 1) % n]]
+        a1 = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+        a2 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+        d = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
+        turns.append((abs(d), i))
+    turns.sort(reverse=True)
+    picked = []
+    gap = max(1, n // 8)
+    for _, i in turns:
+        if all(min(abs(i - j), n - abs(i - j)) >= gap for j in picked):
+            picked.append(i)
+        if len(picked) == 4:
+            break
+    return sorted(picked) if len(picked) == 4 else None
+
+
+def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
+    """把一個 UV 島整成矩形：邊界貼到矩形四邊，內部用 Laplacian 平均。
+    pos：{uv索引: (u, v)}；faces：這個島每個面的 UV 索引列表。
+    回傳 ({uv索引: (u, v)}, None) 或 (None, 失敗原因)。"""
+    loops = boundary_loops(faces)
+    if len(loops) != 1:
+        return None, u"有洞或邊界不只一圈"
+    loop = loops[0]
+    if _signed_area(loop, pos) < 0:
+        loop = list(reversed(loop))
+    corners = find_corners(loop, pos, faces, strict)
+    if not corners:
+        return None, u"找不到四個角"
+    corners = sorted(corners)
+    n = len(loop)
+    sides = []
+    for k in range(4):
+        a, b = corners[k], corners[(k + 1) % 4]
+        idx = [(a + j) % n for j in range(((b - a) % n) + 1)]
+        sides.append([loop[i] for i in idx])
+
+    def arclen(side):
+        return sum(math.hypot(pos[side[i]][0] - pos[side[i - 1]][0],
+                              pos[side[i]][1] - pos[side[i - 1]][1]) for i in range(1, len(side)))
+
+    # 讓第 0 邊是最接近水平往右的那一邊
+    def horiz(side):
+        d = (pos[side[-1]][0] - pos[side[0]][0], pos[side[-1]][1] - pos[side[0]][1])
+        l = math.hypot(*d) or 1.0
+        return d[0] / l
+    start = max(range(4), key=lambda k: horiz(sides[k]))
+    sides = sides[start:] + sides[:start]
+
+    L = [arclen(s) for s in sides]
+    if L[1] + L[3] > L[0] + L[2]:  # 長邊放水平，帶子會被拉成橫的
+        sides = sides[1:] + sides[:1]
+        L = L[1:] + L[:1]
+    w = max((L[0] + L[2]) * 0.5, 1e-6)
+    h = max((L[1] + L[3]) * 0.5, 1e-6)
+    us = [p[0] for p in pos.values()]
+    vs = [p[1] for p in pos.values()]
+    ox, oy = min(us), min(vs)
+    rect = [((ox, oy), (ox + w, oy)), ((ox + w, oy), (ox + w, oy + h)),
+            ((ox + w, oy + h), (ox, oy + h)), ((ox, oy + h), (ox, oy))]
+
+    new = {}
+    for side, (p0, p1), length in zip(sides, rect, L):
+        m = len(side) - 1
+        acc = 0.0
+        for j, uv in enumerate(side):
+            if equal_spacing or length <= 1e-12:
+                t = j / float(m)
+            else:
+                if j > 0:
+                    acc += math.hypot(pos[side[j]][0] - pos[side[j - 1]][0],
+                                      pos[side[j]][1] - pos[side[j - 1]][1])
+                t = acc / length
+            new[uv] = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+
+    # 內部：Gauss-Seidel Laplacian（四邊面網格會變成整齊的格子）
+    nbrs = {}
+    for (a, b) in uv_edges_from_faces(faces):
+        nbrs.setdefault(a, set()).add(b)
+        nbrs.setdefault(b, set()).add(a)
+    interior = [i for i in pos if i not in new]
+    cur = dict(pos)
+    cur.update(new)
+    tol = max(w, h) * 1e-7
+    for _ in range(iterations):
+        moved = 0.0
+        for i in interior:
+            nb = nbrs.get(i)
+            if not nb:
+                continue
+            su = sv = 0.0
+            for j in nb:
+                su += cur[j][0]
+                sv += cur[j][1]
+            nu, nv = su / len(nb), sv / len(nb)
+            moved = max(moved, abs(nu - cur[i][0]) + abs(nv - cur[i][1]))
+            cur[i] = (nu, nv)
+        if moved < tol:
+            break
+    return dict((i, cur[i]) for i in pos), None
+
+
+def straighten_uvs(pos):
+    """把一串 UV 對齊成一條水平或垂直的直線（依範圍較大的方向）。"""
+    if len(pos) < 2:
+        return {}
+    us = [p[0] for p in pos.values()]
+    vs = [p[1] for p in pos.values()]
+    if max(us) - min(us) >= max(vs) - min(vs):
+        mv = sum(vs) / len(vs)
+        return dict((i, (p[0], mv)) for i, p in pos.items())
+    mu = sum(us) / len(us)
+    return dict((i, (mu, p[1])) for i, p in pos.items())
 
 
 # ---------------------------------------------------------------------------
@@ -1447,6 +1614,150 @@ def uv_editor(*_):
         _warn(u"開不了 UV Editor，請從 Windows > Modeling Editors > UV Editor 開啟")
 
 
+def _uv_shell_data(obj):
+    fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+    us, vs = fn.getUVs()
+    counts, ids = fn.getAssignedUVs()
+    _, shell_ids = fn.getUvShellsIds()
+    faces_by_shell = {}
+    k = 0
+    for c in counts:
+        f = list(ids[k:k + c])
+        k += c
+        if c >= 3:
+            faces_by_shell.setdefault(shell_ids[f[0]], []).append(f)
+    return list(us), list(vs), list(shell_ids), faces_by_shell
+
+
+def _selected_uv_ids(obj):
+    shapes = set(x.split("|")[-1] for x in (cmds.listRelatives(obj, shapes=True) or []))
+    shapes.add(obj.split("|")[-1])
+    comps = [c for c in (cmds.ls(selection=True) or [])
+             if "." in c and c.split(".")[0].split("|")[-1] in shapes]
+    if not comps:
+        return None
+    uvs = cmds.ls(cmds.polyListComponentConversion(comps, toUV=True) or [], flatten=True)
+    out = []
+    for u in uvs:
+        m = _IDX_RE.search(u)
+        if m:
+            out.append(int(m.group(1)))
+    return out or None
+
+
+def _set_uvs(obj, new):
+    for i, (u, v) in new.items():
+        cmds.polyEditUV("%s.map[%d]" % (obj, i), u=u, v=v, relative=False)
+
+
+def uv_box(*_):
+    """方正化：有選 UV／面就整選到的島；沒選就自動找四邊面帶子和格子。"""
+    objs = uv_targets()
+    if not objs:
+        return
+
+    def go():
+        done = skipped = 0
+        reasons = set()
+        for o in objs:
+            if not _has_uvs(o):
+                continue
+            us, vs, shell_ids, faces_by_shell = _uv_shell_data(o)
+            sel = _selected_uv_ids(o)
+            if sel:
+                shells, strict = set(shell_ids[i] for i in sel), False
+            else:
+                shells, strict = set(faces_by_shell.keys()), True
+            for sh in shells:
+                faces = faces_by_shell.get(sh)
+                if not faces:
+                    continue
+                uvset = set(i for f in faces for i in f)
+                pos = dict((i, (us[i], vs[i])) for i in uvset)
+                new, err = box_shell(pos, faces, equal_spacing=SETTINGS["uv_equal"], strict=strict)
+                if err:
+                    skipped += 1
+                    reasons.add(err)
+                    continue
+                _set_uvs(o, new)
+                done += 1
+        if done:
+            msg = u"已方正化 %d 個 UV 島" % done
+            if skipped:
+                msg += u"，跳過 %d 個（%s）" % (skipped, u"、".join(sorted(reasons)))
+            _info(msg)
+        else:
+            _warn(u"沒有可以方正化的 UV 島。沒選東西時只會處理四邊面的帶子和格子；"
+                  u"要整其他形狀的島，先選它的 UV 或面")
+    _uv_chunk("retopoKit_box", go)
+
+
+def uv_straighten(*_):
+    objs = uv_targets()
+    if not objs:
+        return
+
+    def go():
+        n = 0
+        for o in objs:
+            sel = _selected_uv_ids(o)
+            if not sel:
+                continue
+            us, vs = om.MFnMesh(_dag(_mesh_shape(o))).getUVs()
+            new = straighten_uvs(dict((i, (us[i], vs[i])) for i in sel))
+            _set_uvs(o, new)
+            n += len(new)
+        if n:
+            _info(u"已把 %d 個 UV 對齊成一條直線" % n)
+        else:
+            _warn(u"先選一排 UV 或邊（在 UV 編輯器或模型上都可以）")
+    _uv_chunk("retopoKit_straighten", go)
+
+
+def uv_merge_splits(*_):
+    objs = uv_targets()
+    if not objs:
+        return
+
+    def go():
+        for o in objs:
+            if _has_uvs(o):
+                before = cmds.polyEvaluate(o, uvcoord=True)
+                cmds.polyMergeUV(o + ".map[*]", distance=0.0001, constructionHistory=False)
+                after = cmds.polyEvaluate(o, uvcoord=True)
+                _info(u"%s：接回 %d 個重疊的 UV（真正的接縫不會被縫起來）"
+                      % (o.split("|")[-1], before - after))
+    _uv_chunk("retopoKit_mergeUV", go)
+
+
+GPACK_URL = "https://giosculpts.gumroad.com/l/gpack"
+
+
+def gpack_available():
+    try:
+        import importlib.util
+        return importlib.util.find_spec("gpack") is not None
+    except Exception:
+        return False
+
+
+def gpack_open(*_):
+    try:
+        import gpack
+    except Exception:
+        _warn(u"找不到 G-Pack。到 Gumroad 免費下載後，把 gpack.py 拖進 Maya 安裝")
+        return
+    for name in ("show", "main", "run", "launch", "ui", "start", "showUI", "create_ui"):
+        fn = getattr(gpack, name, None)
+        if callable(fn):
+            try:
+                fn()
+                return
+            except TypeError:
+                continue
+    _warn(u"偵測到 G-Pack，但不確定怎麼從這裡打開它，請用工具架上的 G-Pack 按鈕")
+
+
 def get_uv_data(obj):
     """回傳 (us, vs, 每面 UV 數, UV 索引, 島數) 給預覽畫圖。"""
     fn = om.MFnMesh(_dag(_mesh_shape(obj)))
@@ -1679,6 +1990,22 @@ def _draw_icon(name, size=28, color=C_TEXT, accent=C_ACCENT):
         poly([(4, 6), (11, 12), (4, 18)], True)
         p.setPen(acc)
         poly([(12, 6), (19, 12), (12, 18)], True)
+    elif name == "box":
+        poly([(4, 8), (9, 4), (15, 7), (20, 5)])
+        poly([(4, 19), (10, 16), (15, 20), (20, 17)])
+        p.setPen(acc)
+        p.drawRect(R(5, 9, 14, 6))
+    elif name == "straight":
+        poly([(3, 15), (8, 10), (13, 14), (18, 9), (21, 11)])
+        p.setPen(acc)
+        line(3, 19, 21, 19)
+        for x in (3, 9, 15, 21):
+            p.drawEllipse(R(x - 1.2, 17.8, 2.4, 2.4))
+    elif name == "mergeuv":
+        p.drawRect(R(3, 6, 8, 12))
+        p.drawRect(R(13, 6, 8, 12))
+        p.setPen(acc)
+        line(11, 9, 13, 9); line(11, 15, 13, 15)
     elif name == "refresh":
         p.drawArc(R(5, 5, 14, 14), 40 * 16, 280 * 16)
         poly([(17, 3), (18, 8), (13, 8)])
@@ -2175,8 +2502,48 @@ if QtWidgets is not None:
             self.spin_rep.valueChanged.connect(uv_checker_repeat)
             lay.addWidget(_hrow(32, _label(u"格數"), self.spin_rep, "stretch",
                                 _action("uveditor", u"開 UV 編輯器", u"開啟 Maya 的 UV Editor 細修", uv_editor)))
+
+            lay.addSpacing(8)
+            lay.addWidget(StepHeader(5, u"整理", u"把帶子和格子整成整齊的矩形，接回轉移後裂開的 UV"))
+            g5 = QtWidgets.QGridLayout()
+            g5.setContentsMargins(32, 0, 0, 0)
+            g5.setSpacing(8)
+            g5.addWidget(_action("box", u"方正化", u"選了 UV 島就整它；沒選就自動整所有四邊面帶子和格子", uv_box), 0, 0)
+            g5.addWidget(_action("straight", u"對齊成直線", u"選一排 UV 或邊，拉成一條水平或垂直線", uv_straighten), 0, 1)
+            g5.addWidget(_action("mergeuv", u"接回裂開的 UV", u"把位置重疊、其實該連在一起的 UV 接回去", uv_merge_splits), 1, 0, 1, 2)
+            lay.addLayout(g5)
+            self.chk_equal = QtWidgets.QCheckBox(u"邊界點等距（四邊面網格會變成整齊格子）")
+            self.chk_equal.setChecked(SETTINGS["uv_equal"])
+            self.chk_equal.toggled.connect(lambda v: SETTINGS.__setitem__("uv_equal", v))
+            lay.addWidget(_hrow(32, self.chk_equal, "stretch"))
+            self.gpack_row = QtWidgets.QWidget()
+            gl = QtWidgets.QHBoxLayout(self.gpack_row)
+            gl.setContentsMargins(32, 4, 0, 0)
+            gl.setSpacing(8)
+            self.lbl_gpack = _label(u"", "rkHint", wrap=True)
+            self.btn_gpack = QtWidgets.QPushButton(u"")
+            self.btn_gpack.clicked.connect(self._gpack_clicked)
+            gl.addWidget(self.lbl_gpack, 1)
+            gl.addWidget(self.btn_gpack)
+            lay.addWidget(self.gpack_row)
+            self.refresh_gpack()
             lay.addStretch(1)
             return w
+
+        def refresh_gpack(self):
+            found = gpack_available() if IN_MAYA else False
+            if found:
+                self.lbl_gpack.setText(u"已偵測到 G-Pack，可以用它做更細的方正化、拉直和排版")
+                self.btn_gpack.setText(u"開啟 G-Pack")
+            else:
+                self.lbl_gpack.setText(u"裝了免費的 G-Pack 外掛，這裡會多一個開啟它的按鈕")
+                self.btn_gpack.setText(u"下載 G-Pack")
+
+        def _gpack_clicked(self):
+            if IN_MAYA and gpack_available():
+                gpack_open()
+            else:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(GPACK_URL))
 
         # -- 設定分頁 --------------------------------------------------------
         def _settings_tab(self):
