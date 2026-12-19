@@ -40,7 +40,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -71,6 +71,13 @@ SETTINGS = {
     "checker_repeat": 16,   # 棋盤格格數
     "uv_equal": True,       # 方正化時邊界點等距
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
+    "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
+    "ref_distance": 0.0,    # 三視圖：參考圖離中心多遠（0 = 自動）
+    "ref_alpha": 0.6,       # 三視圖：圖片不透明度
+    "ref_cx": 0.0, "ref_cz": 0.0, "ref_base": 0.0,  # 角色中心與腳底
+    "ref_detect": True,     # 自動偵測圖上角色範圍
+    "sil_alpha": 0.35,      # 剪影透明度
+    "ref_lock": True,       # 參考圖鎖定（點不到）
 }
 
 
@@ -622,6 +629,47 @@ def bridge_divisions(chain_a, chain_b, pos):
     return max(0, int(round(gap / avg)) - 1)
 
 
+def subject_bounds(get_pixel, w, h, tol=40):
+    """找出圖上角色的範圍（去掉背景）。get_pixel(x, y) -> (r, g, b, a)。
+    背景用四個角的顏色判斷；透明像素也算背景。回傳 (x0, y0, x1, y1)，0～1、y 從上往下。"""
+    corners = [get_pixel(0, 0), get_pixel(w - 1, 0), get_pixel(0, h - 1), get_pixel(w - 1, h - 1)]
+    opaque = [c for c in corners if c[3] > 20]
+    bg = tuple(sum(c[i] for c in opaque) / len(opaque) for i in range(3)) if opaque else None
+    x0, y0, x1, y1 = w, h, -1, -1
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = get_pixel(x, y)
+            if a <= 20:
+                continue
+            if bg is not None and max(abs(r - bg[0]), abs(g - bg[1]), abs(b - bg[2])) <= tol:
+                continue
+            if x < x0:
+                x0 = x
+            if x > x1:
+                x1 = x
+            if y < y0:
+                y0 = y
+            if y > y1:
+                y1 = y
+    if x1 < 0:
+        return None
+    return (x0 / float(w), y0 / float(h), (x1 + 1) / float(w), (y1 + 1) / float(h))
+
+
+def ref_plane_layout(img_w, img_h, bounds, height, center_h, base_y, flip=False):
+    """算參考圖大小和位置，讓圖上角色的高度＝height、腳底在 base_y、水平置中在 center_h。
+    回傳 (平面寬, 平面高, 水平位移, 平面中心 y)。水平位移是沿著平面自己的左右方向。"""
+    bx0, by0, bx1, by1 = bounds or (0.0, 0.0, 1.0, 1.0)
+    sub_h = max(by1 - by0, 1e-4)
+    ph = height / sub_h
+    pw = ph * img_w / float(max(img_h, 1))
+    off = ((bx0 + bx1) * 0.5 - 0.5) * pw
+    if flip:
+        off = -off
+    cy = base_y - (0.5 - by1) * ph
+    return pw, ph, center_h - off, cy
+
+
 def straighten_uvs(pos):
     """把一串 UV 對齊成一條水平或垂直的直線（依範圍較大的方向）。"""
     if len(pos) < 2:
@@ -789,6 +837,7 @@ class _State(object):
         self.press_xy = None
         self.stroke = []
         self.checker_restore = {}
+        self.sil_restore = {}
 
 
 STATE = _State()
@@ -1540,6 +1589,304 @@ def check_for_updates(silent=False, *_):
     t = threading.Thread(target=worker)
     t.daemon = True
     t.start()
+
+
+# ---------------------------------------------------------------------------
+# 三視圖參考板
+# ---------------------------------------------------------------------------
+REF_GRP = "retopoKit_refs_GRP"
+REF_VIEWS = {"front": u"正面", "side": u"側面"}
+SIL_MAT = "retopoKit_silhouette_MAT"
+
+
+def project_info():
+    """回傳 (專案根目錄, sourceimages 路徑, 是不是預設專案)。"""
+    import os
+    root = cmds.workspace(q=True, rootDirectory=True)
+    rule = cmds.workspace(fileRuleEntry="sourceImages") or "sourceimages"
+    path = cmds.workspace(expandName=rule)
+    norm = os.path.normpath(root).replace("\\", "/").lower().rstrip("/")
+    is_default = norm.endswith("/projects/default")
+    return root, path, is_default
+
+
+def copy_to_sourceimages(src):
+    """把圖片複製到專案的 sourceimages（已經在裡面就直接用；同名但內容不同就改名）。"""
+    import os
+    import shutil
+    import filecmp
+    _, dst_dir, _ = project_info()
+    if not os.path.isdir(dst_dir):
+        os.makedirs(dst_dir)
+    src = os.path.abspath(src)
+    if os.path.normcase(os.path.dirname(src)) == os.path.normcase(os.path.abspath(dst_dir)):
+        return src
+    base, ext = os.path.splitext(os.path.basename(src))
+    dst = os.path.join(dst_dir, base + ext)
+    n = 1
+    while os.path.exists(dst):
+        try:
+            if filecmp.cmp(src, dst, shallow=False):
+                return dst
+        except Exception:
+            pass
+        dst = os.path.join(dst_dir, "%s_%d%s" % (base, n, ext))
+        n += 1
+    shutil.copy2(src, dst)
+    return dst
+
+
+def _image_info(path):
+    """讀圖片尺寸，並偵測角色範圍（縮小到 256px 再掃，很快）。"""
+    if QtGui is None:
+        return None, None, None
+    img = QtGui.QImage(path)
+    if img.isNull():
+        return None, None, None
+    w, h = img.width(), img.height()
+    bounds = None
+    if SETTINGS["ref_detect"]:
+        small = img.scaled(256, 256, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        small = small.convertToFormat(QtGui.QImage.Format_ARGB32)
+        sw, sh = small.width(), small.height()
+
+        def px(x, y):
+            v = small.pixel(x, y)
+            return ((v >> 16) & 255, (v >> 8) & 255, v & 255, (v >> 24) & 255)
+        bounds = subject_bounds(px, sw, sh)
+    return w, h, bounds
+
+
+def _ref_name(view):
+    return "retopoKit_ref_%s" % view
+
+
+def _ref_target_bbox():
+    """角色範圍：優先用選取的網格，其次高模。回傳 bbox 或 None。"""
+    objs = [o for o in (cmds.ls(selection=True, objectsOnly=True, type="transform") or [])
+            if _mesh_shape(o) and not o.startswith("retopoKit_ref")]
+    if not objs and STATE.surface and cmds.objExists(STATE.surface.name):
+        objs = [STATE.surface.name]
+    if not objs:
+        return None
+    return cmds.exactWorldBoundingBox(objs)
+
+
+def ref_fit_to_model(*_):
+    bb = _ref_target_bbox()
+    if not bb:
+        _warn(u"先選角色模型（或設好高模），再按這個")
+        return
+    SETTINGS["ref_height"] = round(bb[4] - bb[1], 4)
+    SETTINGS["ref_base"] = bb[1]
+    SETTINGS["ref_cx"] = (bb[0] + bb[3]) * 0.5
+    SETTINGS["ref_cz"] = (bb[2] + bb[5]) * 0.5
+    SETTINGS["ref_distance"] = 0.0
+    _notify("settings")
+    ref_relayout()
+    _info(u"已把參考圖對齊到模型：高度 %.3g" % SETTINGS["ref_height"])
+
+
+def _ref_height():
+    h = float(SETTINGS["ref_height"])
+    if h > 0:
+        return h
+    bb = _ref_target_bbox()
+    return (bb[4] - bb[1]) if bb else 10.0
+
+
+def _ref_distance(height):
+    d = float(SETTINGS["ref_distance"])
+    return d if d > 0 else height * 0.6
+
+
+def _ref_place(view):
+    tr = _ref_name(view)
+    if not cmds.objExists(tr):
+        return
+    shape = (cmds.listRelatives(tr, shapes=True) or [None])[0]
+    w = cmds.getAttr(tr + ".rkImgW")
+    h = cmds.getAttr(tr + ".rkImgH")
+    bounds = None
+    braw = cmds.getAttr(tr + ".rkBounds") or ""
+    if braw:
+        try:
+            bounds = tuple(float(x) for x in braw.split(","))
+        except Exception:
+            bounds = None
+    flip = bool(cmds.getAttr(tr + ".rkFlip"))
+    height = _ref_height()
+    dist = _ref_distance(height)
+    base = float(SETTINGS["ref_base"])
+    if view == "front":
+        pw, ph, hpos, cy = ref_plane_layout(w, h, bounds, height, SETTINGS["ref_cx"], base, flip)
+        cmds.xform(tr, worldSpace=True, translation=(hpos, cy, SETTINGS["ref_cz"] - dist),
+                   rotation=(0, 0, 0))
+    else:
+        # 側面圖面向 +X；平面自己的右邊是世界 -Z，所以水平中心用 -cz 計算
+        pw, ph, hpos, cy = ref_plane_layout(w, h, bounds, height, -SETTINGS["ref_cz"], base, flip)
+        cmds.xform(tr, worldSpace=True, translation=(SETTINGS["ref_cx"] - dist, cy, -hpos),
+                   rotation=(0, 90, 0))
+    cmds.setAttr(tr + ".scaleX", -1 if flip else 1)
+    if shape:
+        for attr, val in (("width", pw), ("height", ph), ("alphaGain", float(SETTINGS["ref_alpha"]))):
+            try:
+                cmds.setAttr("%s.%s" % (shape, attr), val)
+            except Exception:
+                pass
+
+
+def ref_relayout(*_):
+    _undo_off()
+    try:
+        for v in REF_VIEWS:
+            _ref_place(v)
+    finally:
+        _undo_on()
+
+
+def ref_set_image(view, path):
+    """選好圖片後：複製進 sourceimages、建立或更新參考平面、自動對齊。回傳專案裡的路徑。"""
+    try:
+        dst = copy_to_sourceimages(path)
+    except Exception as e:
+        _warn(u"複製圖片失敗：%s" % e)
+        return None
+    w, h, bounds = _image_info(dst)
+    if not w:
+        _warn(u"讀不了這張圖（支援 png、jpg、tif、bmp、tga）")
+        return None
+    tr = _ref_name(view)
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_ref")
+    try:
+        if not cmds.objExists(REF_GRP):
+            cmds.group(empty=True, name=REF_GRP)
+        if cmds.objExists(tr):
+            shape = cmds.listRelatives(tr, shapes=True)[0]
+            cmds.setAttr(shape + ".imageName", dst, type="string")
+        else:
+            res = cmds.imagePlane(fileName=dst, showInAllViews=True, maintainRatio=False)
+            node = cmds.rename(res[0], tr)
+            cmds.parent(node, REF_GRP)
+            for attr, kw in (("rkImgW", {"attributeType": "long"}), ("rkImgH", {"attributeType": "long"}),
+                             ("rkBounds", {"dataType": "string"}), ("rkFlip", {"attributeType": "bool"})):
+                cmds.addAttr(tr, longName=attr, **kw)
+        cmds.setAttr(tr + ".rkImgW", w)
+        cmds.setAttr(tr + ".rkImgH", h)
+        cmds.setAttr(tr + ".rkBounds", ",".join("%.5f" % b for b in bounds) if bounds else "",
+                     type="string")
+        _ref_place(view)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    ref_lock(SETTINGS["ref_lock"])
+    _info(u"%s參考圖已放好（圖片在專案 sourceimages 裡）%s" % (
+        REF_VIEWS[view], u"" if bounds else u"，沒偵測到角色範圍，用整張圖對齊"))
+    return dst
+
+
+def ref_remove(view):
+    tr = _ref_name(view)
+    if cmds.objExists(tr):
+        cmds.delete(tr)
+    if cmds.objExists(REF_GRP) and not cmds.listRelatives(REF_GRP, children=True):
+        cmds.delete(REF_GRP)
+
+
+def ref_flip(view):
+    tr = _ref_name(view)
+    if cmds.objExists(tr):
+        cmds.setAttr(tr + ".rkFlip", not cmds.getAttr(tr + ".rkFlip"))
+        ref_relayout()
+
+
+def ref_lock(on):
+    if not cmds.objExists(REF_GRP):
+        return
+    _undo_off()
+    try:
+        cmds.setAttr(REF_GRP + ".overrideEnabled", 1 if on else 0)
+        cmds.setAttr(REF_GRP + ".overrideDisplayType", 2 if on else 0)  # 2 = Reference，點不到
+    finally:
+        _undo_on()
+
+
+def ref_visible(on):
+    if cmds.objExists(REF_GRP):
+        _undo_off()
+        try:
+            cmds.setAttr(REF_GRP + ".visibility", bool(on))
+        finally:
+            _undo_on()
+
+
+def ref_current(view):
+    """目前這個視角的圖片路徑（沒有就 None）。"""
+    tr = _ref_name(view)
+    if not cmds.objExists(tr):
+        return None
+    shape = (cmds.listRelatives(tr, shapes=True) or [None])[0]
+    return cmds.getAttr(shape + ".imageName") if shape else None
+
+
+def ref_look(view):
+    panel = cmds.getPanel(withFocus=True)
+    if cmds.getPanel(typeOf=panel) != "modelPanel":
+        panels = cmds.getPanel(type="modelPanel") or []
+        panel = panels[0] if panels else None
+    if panel:
+        cmds.lookThru(panel, "front" if view == "front" else ("side" if view == "side" else "persp"))
+        cmds.viewFit(panel=panel, allObjects=True)
+
+
+def _sil_sg():
+    if not cmds.objExists(SIL_MAT):
+        m = cmds.shadingNode("surfaceShader", asShader=True, name=SIL_MAT)
+        cmds.setAttr(m + ".outColor", 0.02, 0.02, 0.02, type="double3")
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=SIL_MAT + "SG")
+        cmds.connectAttr(m + ".outColor", sg + ".surfaceShader", force=True)
+    a = float(SETTINGS["sil_alpha"])
+    cmds.setAttr(SIL_MAT + ".outTransparency", a, a, a, type="double3")
+    sgs = cmds.listConnections(SIL_MAT + ".outColor", type="shadingEngine") or []
+    return sgs[0] if sgs else None
+
+
+def silhouette(on):
+    """剪影比對：把模型變成半透明黑色剪影，疊在原畫上看輪廓有沒有對齊。"""
+    _undo_off()
+    try:
+        if on:
+            objs = [o for o in (cmds.ls(selection=True, objectsOnly=True, type="transform") or [])
+                    if _mesh_shape(o) and not o.startswith("retopoKit_ref")]
+            if not objs and STATE.surface and cmds.objExists(STATE.surface.name):
+                objs = [STATE.surface.name]
+            if not objs:
+                _warn(u"先選要比對的模型")
+                return False
+            sg = _sil_sg()
+            for o in objs:
+                if o not in STATE.sil_restore:
+                    STATE.sil_restore[o] = [x for x in (cmds.listConnections(_mesh_shape(o), type="shadingEngine") or [])
+                                            if x != sg]
+                cmds.sets(o, edit=True, forceElement=sg)
+            _info(u"剪影比對中：%d 個模型。切到正面或側面視角看輪廓" % len(objs))
+        else:
+            for o, old in list(STATE.sil_restore.items()):
+                if cmds.objExists(o):
+                    cmds.sets(o, edit=True, forceElement=(old or ["initialShadingGroup"])[0])
+            STATE.sil_restore.clear()
+        return True
+    finally:
+        _undo_on()
+
+
+def silhouette_alpha(value):
+    SETTINGS["sil_alpha"] = float(value)
+    if cmds.objExists(SIL_MAT):
+        _undo_off()
+        try:
+            cmds.setAttr(SIL_MAT + ".outTransparency", value, value, value, type="double3")
+        finally:
+            _undo_on()
 
 
 # ---------------------------------------------------------------------------
@@ -2677,10 +3024,11 @@ if QtWidgets is not None:
 
             self.tabs = QtWidgets.QTabWidget()
             self.tabs.setDocumentMode(True)
+            self.tabs.addTab(self._scroll(self._ref_tab()), u"三視圖")
             self.tabs.addTab(self._scroll(self._retopo_tab()), u"重拓樸")
             self.tabs.addTab(self._scroll(self._uv_tab()), u"拆 UV")
             self.tabs.addTab(self._scroll(self._settings_tab()), u"設定")
-            self.tabs.currentChanged.connect(lambda i: self.refresh_uv() if i == 1 else None)
+            self.tabs.currentChanged.connect(lambda i: self.refresh_uv() if i == 2 else self.refresh_ref() if i == 0 else None)
             lay.addWidget(self.tabs, 1)
 
             self.status = _label(u"選高模，按「設為高模」開始", "rkStatus", wrap=True)
@@ -2699,6 +3047,161 @@ if QtWidgets is not None:
             lay.setContentsMargins(16, 12, 16, 16)
             lay.setSpacing(8)
             return w, lay
+
+        # -- 三視圖分頁 ------------------------------------------------------
+        def _ref_tab(self):
+            w, lay = self._page()
+            lay.addWidget(_label(u"專案", "rkSection"))
+            self.lbl_proj = _label(u"", "rkHint", wrap=True)
+            b_dir = QtWidgets.QPushButton(u"開啟 sourceimages")
+            b_dir.clicked.connect(self._open_sourceimages)
+            lay.addWidget(self.lbl_proj)
+            lay.addWidget(_hrow(b_dir, "stretch"))
+
+            lay.addSpacing(8)
+            lay.addWidget(_label(u"原畫", "rkSection"))
+            lay.addWidget(_label(u"選圖後會複製到專案的 sourceimages，自動放到模型後面並對齊身高", "rkHint", wrap=True))
+            self.ref_slots = {}
+            for view in ("front", "side"):
+                lay.addWidget(self._ref_slot(view))
+
+            lay.addSpacing(8)
+            lay.addWidget(_label(u"對齊", "rkSection"))
+            b_fit = QtWidgets.QPushButton(u"對齊到選取的模型")
+            b_fit.setIcon(_draw_icon("target", 16))
+            b_fit.setToolTip(u"用模型的身高、腳底、中心重新擺放參考圖")
+            b_fit.clicked.connect(lambda *_: ref_fit_to_model())
+            lay.addWidget(_hrow(b_fit, "stretch"))
+            self.spin_refh = _spin(SETTINGS["ref_height"], 0.0, 1e6, 0.1, 3)
+            self.spin_refh.setSpecialValueText(u"自動")
+            self.spin_refh.valueChanged.connect(lambda v: (SETTINGS.__setitem__("ref_height", v), ref_relayout()))
+            self.spin_refbase = _spin(SETTINGS["ref_base"], -1e6, 1e6, 0.1, 3)
+            self.spin_refbase.valueChanged.connect(lambda v: (SETTINGS.__setitem__("ref_base", v), ref_relayout()))
+            self.spin_refd = _spin(SETTINGS["ref_distance"], 0.0, 1e6, 0.1, 3)
+            self.spin_refd.setSpecialValueText(u"自動")
+            self.spin_refd.valueChanged.connect(lambda v: (SETTINGS.__setitem__("ref_distance", v), ref_relayout()))
+            self.sld_refa = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            self.sld_refa.setRange(5, 100)
+            self.sld_refa.setValue(int(SETTINGS["ref_alpha"] * 100))
+            self.sld_refa.valueChanged.connect(lambda v: (SETTINGS.__setitem__("ref_alpha", v / 100.0), ref_relayout()))
+            self.chk_detect = QtWidgets.QCheckBox(u"自動偵測圖上角色範圍（白底或透明背景最準）")
+            self.chk_detect.setChecked(SETTINGS["ref_detect"])
+            self.chk_detect.toggled.connect(lambda v: SETTINGS.__setitem__("ref_detect", v))
+            lay.addWidget(_form([(u"角色身高", self.spin_refh), (u"腳底高度", self.spin_refbase),
+                                 (u"離模型距離", self.spin_refd), (u"圖片不透明度", self.sld_refa)]))
+            lay.addWidget(_hrow(20, self.chk_detect, "stretch"))
+            self.chk_reflock = QtWidgets.QCheckBox(u"鎖定參考圖（點不到）")
+            self.chk_reflock.setChecked(SETTINGS["ref_lock"])
+            self.chk_reflock.toggled.connect(lambda v: (SETTINGS.__setitem__("ref_lock", v), ref_lock(v)))
+            self.chk_refshow = QtWidgets.QCheckBox(u"顯示參考圖")
+            self.chk_refshow.setChecked(True)
+            self.chk_refshow.toggled.connect(lambda v: ref_visible(v))
+            lay.addWidget(_hrow(20, self.chk_refshow, self.chk_reflock, "stretch", spacing=16))
+
+            lay.addSpacing(8)
+            lay.addWidget(_label(u"比對輪廓", "rkSection"))
+            self.btn_sil = _action("eye", u"剪影比對", u"把選取的模型變成半透明黑色剪影，疊在原畫上看輪廓；再按一次還原",
+                                   self._toggle_sil, True)
+            lay.addWidget(self.btn_sil)
+            self.sld_sil = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            self.sld_sil.setRange(0, 90)
+            self.sld_sil.setValue(int(SETTINGS["sil_alpha"] * 100))
+            self.sld_sil.valueChanged.connect(lambda v: silhouette_alpha(v / 100.0))
+            lay.addWidget(_hrow(20, _label(u"實心", "rkHint"), self.sld_sil, _label(u"透明", "rkHint")))
+            vf = QtWidgets.QPushButton(u"正面視角")
+            vf.clicked.connect(lambda *_: ref_look("front"))
+            vs = QtWidgets.QPushButton(u"側面視角")
+            vs.clicked.connect(lambda *_: ref_look("side"))
+            vp = QtWidgets.QPushButton(u"透視")
+            vp.clicked.connect(lambda *_: ref_look("persp"))
+            lay.addWidget(_hrow(vf, vs, vp))
+            lay.addStretch(1)
+            return w
+
+        def _ref_slot(self, view):
+            card = QtWidgets.QFrame()
+            card.setObjectName("rkCard")
+            h = QtWidgets.QHBoxLayout(card)
+            h.setContentsMargins(8, 8, 8, 8)
+            h.setSpacing(12)
+            thumb = QtWidgets.QLabel()
+            thumb.setFixedSize(72, 72)
+            thumb.setAlignment(QtCore.Qt.AlignCenter)
+            thumb.setStyleSheet("background: #2a2a2a; border-radius: 4px; color: %s;" % C_TEXT3)
+            thumb.setText(u"沒有圖")
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(4)
+            title = QtWidgets.QLabel(REF_VIEWS[view])
+            title.setStyleSheet("font-size: 13px; font-weight: 500;")
+            name = _label(u"還沒選圖片", "rkHint")
+            b_pick = QtWidgets.QPushButton(u"選擇圖片")
+            b_pick.clicked.connect(lambda *_: self._pick_ref(view))
+            b_flip = QtWidgets.QPushButton(u"左右翻轉")
+            b_flip.clicked.connect(lambda *_: ref_flip(view))
+            b_del = QtWidgets.QToolButton()
+            b_del.setText(u"移除")
+            b_del.clicked.connect(lambda *_: (ref_remove(view), self.refresh_ref()))
+            col.addWidget(title)
+            col.addWidget(name)
+            col.addWidget(_hrow(b_pick, b_flip, b_del, "stretch", spacing=6))
+            h.addWidget(thumb)
+            h.addLayout(col, 1)
+            self.ref_slots[view] = (thumb, name)
+            return card
+
+        def _pick_ref(self, view):
+            start = ""
+            if IN_MAYA:
+                try:
+                    start = project_info()[1]
+                except Exception:
+                    start = ""
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, u"選%s原畫" % REF_VIEWS[view], start,
+                u"圖片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.tga)")
+            if not path:
+                return
+            ref_set_image(view, path)
+            self.refresh_ref()
+
+        def _open_sourceimages(self):
+            import os
+            try:
+                path = project_info()[1]
+                if not os.path.isdir(path):
+                    os.makedirs(path)
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+            except Exception as e:
+                _warn(u"打不開資料夾：%s" % e)
+
+        def _toggle_sil(self, on):
+            if not silhouette(on) and on:
+                self.btn_sil.blockSignals(True)
+                self.btn_sil.setChecked(False)
+                self.btn_sil.blockSignals(False)
+
+        def refresh_ref(self):
+            if not hasattr(self, "ref_slots") or not IN_MAYA:
+                return
+            import os
+            try:
+                root, src, is_default = project_info()
+                txt = u"%s\n圖片放在：%s" % (root, src)
+                if is_default:
+                    txt += u"\n目前是 Maya 預設專案。建議先用 File > Set Project 設定你的專案，圖片才會跟著專案走"
+                self.lbl_proj.setText(txt)
+            except Exception:
+                pass
+            for view, (thumb, name) in self.ref_slots.items():
+                path = ref_current(view)
+                if path and os.path.exists(path):
+                    pm = QtGui.QPixmap(path)
+                    thumb.setPixmap(pm.scaled(72, 72, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+                    name.setText(os.path.basename(path))
+                else:
+                    thumb.setPixmap(QtGui.QPixmap())
+                    thumb.setText(u"沒有圖")
+                    name.setText(u"還沒選圖片")
 
         # -- 重拓樸分頁 ------------------------------------------------------
         def _retopo_tab(self):
@@ -2950,6 +3453,11 @@ if QtWidgets is not None:
             if kind == "status":
                 self.refresh_status()
             elif kind == "settings":
+                for sp, key in ((self.spin_refh, "ref_height"), (self.spin_refbase, "ref_base"),
+                                (self.spin_refd, "ref_distance")):
+                    sp.blockSignals(True)
+                    sp.setValue(SETTINGS[key])
+                    sp.blockSignals(False)
                 self.spin_width.setValue(SETTINGS["strip_width"])
                 self.spin_merge.setValue(SETTINGS["merge"])
                 self.spin_center.setValue(SETTINGS["center_tol"])
@@ -3049,6 +3557,7 @@ def show(check_update=True):
     _WINDOW[0] = win
     win.start_jobs()
     win.refresh_status()
+    win.refresh_ref()
     win.show()
     if check_update and _auto_check_enabled():
         check_for_updates(silent=True)
