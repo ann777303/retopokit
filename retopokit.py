@@ -41,11 +41,13 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
 UPDATE_OPTVAR = "retopoKit_autoCheckUpdate"
+FONT_OPTVAR = "retopoKit_fontScale"
+FONT_SCALES = ((u"小", 0.9), (u"標準", 1.0), (u"大", 1.15), (u"特大", 1.3), (u"超大", 1.5))
 
 WINDOW = "retopoKitWin"
 CTX_CONTOUR = "retopoKitContourCtx"
@@ -1635,6 +1637,24 @@ def _auto_check_enabled():
     if not cmds.optionVar(exists=UPDATE_OPTVAR):
         return True
     return bool(cmds.optionVar(q=UPDATE_OPTVAR))
+
+
+def _font_scale():
+    try:
+        if IN_MAYA and cmds.optionVar(exists=FONT_OPTVAR):
+            return min(2.0, max(0.7, float(cmds.optionVar(q=FONT_OPTVAR))))
+    except Exception:
+        pass
+    return 1.0
+
+
+def _fs(px):
+    """依「文字大小」設定換算字級／高度（像素）。"""
+    return int(round(px * _font_scale()))
+
+
+def _scale_css(css):
+    return re.sub(r"font-size:\s*(\d+)px", lambda m: "font-size: %dpx" % _fs(int(m.group(1))), css)
 
 
 def _set_auto_check(value):
@@ -3229,13 +3249,13 @@ if QtWidgets is not None:
             self._desc = desc
             self.setCheckable(checkable)
             self.setCursor(QtCore.Qt.PointingHandCursor)
-            self.setMinimumHeight(64)
+            self.setMinimumHeight(_fs(64))
             self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
             self.setToolTip(desc)
             self._hover = False
 
         def sizeHint(self):
-            return QtCore.QSize(160, 64)
+            return QtCore.QSize(160, _fs(64))
 
         def enterEvent(self, e):
             self._hover = True
@@ -3268,12 +3288,13 @@ if QtWidgets is not None:
                 f.setPointSizeF(f.pointSizeF() + 1)
             f.setWeight(QtGui.QFont.Medium)
             p.setFont(f)
-            p.drawText(QtCore.QRect(x, 10, self.width() - x - 8, 20),
+            th = _fs(20)
+            p.drawText(QtCore.QRect(x, 10, self.width() - x - 8, th),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, self._title)
             f2 = self.font()
             p.setFont(f2)
             p.setPen(QtGui.QColor(C_TEXT2))
-            p.drawText(QtCore.QRect(x, 30, self.width() - x - 8, self.height() - 34),
+            p.drawText(QtCore.QRect(x, 10 + th, self.width() - x - 8, self.height() - 14 - th),
                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop | QtCore.Qt.TextWordWrap, self._desc)
             p.end()
 
@@ -3289,7 +3310,7 @@ if QtWidgets is not None:
             box = QtWidgets.QVBoxLayout()
             box.setSpacing(0)
             t = QtWidgets.QLabel(title)
-            t.setStyleSheet("font-size: 13px; font-weight: 500;")
+            t.setStyleSheet(_scale_css("font-size: 13px; font-weight: 500;"))
             d = QtWidgets.QLabel(desc)
             d.setObjectName("rkHint")
             d.setWordWrap(True)
@@ -3478,7 +3499,7 @@ if QtWidgets is not None:
         def __init__(self, parent=None):
             super(ProjectPicker, self).__init__(parent)
             self.setWindowTitle(u"選擇 Maya 專案")
-            self.setStyleSheet(QSS + "QDialog { background: %s; } QListWidget { background: %s; border: 1px solid %s; border-radius: 4px; } QListWidget::item { padding: 6px; } QListWidget::item:selected { background: %s; }" % (C_BG, C_SURFACE, C_LINE, C_ACCENT_DIM))
+            self.setStyleSheet(_scale_css(QSS) + "QDialog { background: %s; } QListWidget { background: %s; border: 1px solid %s; border-radius: 4px; } QListWidget::item { padding: 6px; } QListWidget::item:selected { background: %s; }" % (C_BG, C_SURFACE, C_LINE, C_ACCENT_DIM))
             self.resize(520, 460)
             self.result_path = None
             self._found = []
@@ -3611,7 +3632,7 @@ if QtWidgets is not None:
             self.setWindowTitle(u"RetopoKit")
             self.setWindowFlags(QtCore.Qt.Window)
             self.resize(400, 760)
-            self.setStyleSheet(QSS)
+            self.setStyleSheet(_scale_css(QSS))
             self._jobs = []
             self._uv_timer = QtCore.QTimer(self)
             self._uv_timer.setSingleShot(True)
@@ -3752,7 +3773,7 @@ if QtWidgets is not None:
             col = QtWidgets.QVBoxLayout()
             col.setSpacing(4)
             title = QtWidgets.QLabel(REF_VIEWS[view])
-            title.setStyleSheet("font-size: 13px; font-weight: 500;")
+            title.setStyleSheet(_scale_css("font-size: 13px; font-weight: 500;"))
             name = _label(u"還沒選圖片", "rkHint")
             b_pick = QtWidgets.QPushButton(u"選擇圖片")
             b_pick.clicked.connect(lambda *_: self._pick_ref(view))
@@ -4121,8 +4142,27 @@ if QtWidgets is not None:
             b = QtWidgets.QPushButton(u"立即檢查更新")
             b.clicked.connect(lambda *_: check_for_updates(silent=False))
             lay.addWidget(_hrow(b, "stretch"))
+
+            lay.addWidget(_label(u"介面", "rkSection"))
+            self.cmb_font = QtWidgets.QComboBox()
+            cur = _font_scale()
+            for i, (name, val) in enumerate(FONT_SCALES):
+                self.cmb_font.addItem(u"%s（%d%%）" % (name, round(val * 100)), val)
+                if abs(val - cur) < 0.01:
+                    self.cmb_font.setCurrentIndex(i)
+            self.cmb_font.activated.connect(self._set_font_scale)
+            lay.addWidget(_hrow(_label(u"文字大小"), self.cmb_font))
+            lay.addWidget(_label(u"選了之後介面會自動重新整理。", "rkHint", wrap=True))
             lay.addStretch(1)
             return w
+
+        def _set_font_scale(self, idx):
+            val = self.cmb_font.itemData(idx)
+            if val is None or abs(float(val) - _font_scale()) < 0.01:
+                return
+            cmds.optionVar(floatValue=(FONT_OPTVAR, float(val)))
+            _REOPEN_TAB[0] = self.tabs.currentIndex()
+            cmds.evalDeferred("import retopokit\nretopokit.show(check_update=False)")
 
         # -- 互動 ------------------------------------------------------------
         def _start_contour(self):
@@ -4247,6 +4287,7 @@ def _maya_main_window():
 
 
 _WINDOW = [None]
+_REOPEN_TAB = [None]
 WS_CONTROL = "retopoKitWorkspaceControl"
 # 右側面板：Modeling Toolkit、Attribute Editor、Channel Box，依序找第一個開著的併成分頁
 _DOCK_TARGETS = ("NEXDockControl", "AttributeEditor", "ChannelBoxLayerEditor")
@@ -4292,6 +4333,12 @@ def _populate(container):
     win.start_jobs()
     win.refresh_status()
     win.refresh_ref()
+    if _REOPEN_TAB[0] is not None:
+        try:
+            win.tabs.setCurrentIndex(_REOPEN_TAB[0])
+        except Exception:
+            pass
+        _REOPEN_TAB[0] = None
     win.show()
     return win
 

@@ -1,4 +1,4 @@
 {
-  "version": "0.7.1",
-  "notes": "RetopoKit 改成停靠在 Maya 右側面板，和 Modeling Toolkit、Channel Box 同一排分頁；工具架按鈕改放在 Poly Modeling"
+  "version": "0.7.2",
+  "notes": "設定分頁新增「文字大小」，可以選小、標準、大、特大、超大"
 }
