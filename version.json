@@ -1,4 +1,4 @@
 {
-  "version": "0.7.0",
-  "notes": "新增「二次元」分頁：球形法線（頭髮天使環、臉部陰影）、瀏海陰影面片、描邊外殼、眼球微動"
+  "version": "0.7.1",
+  "notes": "RetopoKit 改成停靠在 Maya 右側面板，和 Modeling Toolkit、Channel Box 同一排分頁；工具架按鈕改放在 Poly Modeling"
 }

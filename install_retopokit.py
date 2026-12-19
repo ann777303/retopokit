@@ -2,8 +2,8 @@
 """
 把這個檔案直接拖進 Maya 的 3D 視窗就會安裝 RetopoKit：
   1. 把 retopokit.py 複製到你的 Maya scripts 資料夾
-  2. 在目前的工具架（Shelf）加一個 RetopoKit 按鈕
-  3. 打開 RetopoKit 視窗
+  2. 在 Poly Modeling 工具架（Shelf）加一個 RetopoKit 按鈕
+  3. 打開 RetopoKit，停靠在右側面板（和 Modeling Toolkit 同一排分頁）
 （retopokit.py 要和這個檔案放在同一個資料夾）
 """
 import os
@@ -56,12 +56,23 @@ def install():
     if dst_dir not in sys.path:
         sys.path.append(dst_dir)
 
+    shelf = None
     try:
         shelf_top = mel.eval("$tmp = $gShelfTopLevel")
-        shelf = cmds.tabLayout(shelf_top, q=True, selectTab=True)
+        tabs = cmds.tabLayout(shelf_top, q=True, childArray=True) or []
+        # 優先放在 Poly Modeling 工具架，沒有才放目前選中的那排
+        shelf = "PolyModeling" if "PolyModeling" in tabs else cmds.tabLayout(shelf_top, q=True, selectTab=True)
+        for t in tabs:  # 先移除舊的 RetopoKit 按鈕，避免重複
+            for b in cmds.shelfLayout(t, q=True, childArray=True) or []:
+                try:
+                    if cmds.shelfButton(b, q=True, label=True) == "RetopoKit":
+                        cmds.deleteUI(b)
+                except Exception:
+                    pass
         cmds.shelfButton(parent=shelf, label="RetopoKit", annotation=u"RetopoKit 重拓樸工具",
                          image1="commandButton.png", imageOverlayLabel="Retopo",
                          command=SHELF_CMD, sourceType="python")
+        cmds.tabLayout(shelf_top, e=True, selectTab=shelf)
     except Exception as e:
         cmds.warning(u"[RetopoKit] 工具架按鈕沒加成功（%s），可以改用 Script Editor 執行" % e)
 
@@ -69,7 +80,8 @@ def install():
     import retopokit
     importlib.reload(retopokit)
     retopokit.show()
-    cmds.inViewMessage(amg=u"RetopoKit 安裝完成，工具架上多了一個 Retopo 按鈕",
+    where = u"Poly Modeling 工具架" if shelf == "PolyModeling" else u"目前的工具架"
+    cmds.inViewMessage(amg=u"RetopoKit 安裝完成，已停靠在右側面板；%s上多了一個 Retopo 按鈕" % where,
                        pos="topCenter", fade=True)
 
 

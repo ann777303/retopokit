@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -4208,51 +4208,179 @@ if QtWidgets is not None:
                 self._jobs.append(cmds.scriptJob(event=[ev, lambda: self._on_event("uv")]))
             self._jobs.append(cmds.scriptJob(event=["ToolChanged", self._sync_tool]))
             self._jobs.append(cmds.scriptJob(event=["SelectionChanged", self.refresh_status]))
+            # 停靠在右側時，關掉分頁會直接刪除視窗、不會觸發 closeEvent，所以也接 destroyed
+            jobs, listener = self._jobs, self._on_event
+            self.destroyed.connect(lambda *_: _cleanup_window_refs(jobs, listener))
 
         def closeEvent(self, e):
-            for j in self._jobs:
-                try:
-                    if cmds.scriptJob(exists=j):
-                        cmds.scriptJob(kill=j, force=True)
-                except Exception:
-                    pass
-            self._jobs = []
-            if self._on_event in _LISTENERS:
-                _LISTENERS.remove(self._on_event)
+            _cleanup_window_refs(self._jobs, self._on_event)
             super(RetopoKitWindow, self).closeEvent(e)
 
 
-def _maya_main_window():
-    if wrapInstance is None or omui is None:
-        return None
+def _cleanup_window_refs(jobs, listener):
+    for j in list(jobs):
+        try:
+            if cmds.scriptJob(exists=j):
+                cmds.scriptJob(kill=j, force=True)
+        except Exception:
+            pass
+    del jobs[:]
     try:
-        ptr = omui.MQtUtil.mainWindow()
-        return wrapInstance(int(ptr), QtWidgets.QWidget)
+        while listener in _LISTENERS:
+            _LISTENERS.remove(listener)
+    except Exception:
+        pass
+
+
+def _qt_from_ptr(ptr):
+    if not ptr or wrapInstance is None:
+        return None
+    return wrapInstance(int(ptr), QtWidgets.QWidget)
+
+
+def _maya_main_window():
+    try:
+        import maya.OpenMayaUI as omui1  # MQtUtil 只在舊版 API 裡
+        return _qt_from_ptr(omui1.MQtUtil.mainWindow())
     except Exception:
         return None
 
 
 _WINDOW = [None]
+WS_CONTROL = "retopoKitWorkspaceControl"
+# 右側面板：Modeling Toolkit、Attribute Editor、Channel Box，依序找第一個開著的併成分頁
+_DOCK_TARGETS = ("NEXDockControl", "AttributeEditor", "ChannelBoxLayerEditor")
 
 
-def show(check_update=True):
-    if not IN_MAYA:
-        raise RuntimeError("RetopoKit 需要在 Maya 裡執行")
-    if QtWidgets is None:
-        raise RuntimeError("找不到 PySide，RetopoKit 需要 Maya 2022 以上")
-    old = _WINDOW[0]
-    if old is not None:
+def _alive(w):
+    if w is None:
+        return False
+    try:
+        w.objectName()
+        return True
+    except Exception:
+        return False
+
+
+def _close_old_windows(container=None):
+    olds = []
+    app = QtWidgets.QApplication.instance()
+    if app is not None:
+        olds += [w for w in app.topLevelWidgets() if w.objectName() == QT_WINDOW_NAME]
+    if container is not None:
+        olds += container.findChildren(QtWidgets.QWidget, QT_WINDOW_NAME)
+    for w in olds:
         try:
-            old.close()
-            old.deleteLater()
+            w.close()
+            w.setParent(None)
+            w.deleteLater()
         except Exception:
             pass
+
+
+def _populate(container):
+    """把 RetopoKit 介面放進容器（右側停靠面板）。"""
+    _close_old_windows(container)
+    lay = container.layout()
+    if lay is None:
+        lay = QtWidgets.QVBoxLayout(container)
+        lay.setContentsMargins(0, 0, 0, 0)
+    win = RetopoKitWindow(container)
+    win.setWindowFlags(QtCore.Qt.Widget)
+    lay.addWidget(win)
+    _WINDOW[0] = win
+    win.start_jobs()
+    win.refresh_status()
+    win.refresh_ref()
+    win.show()
+    return win
+
+
+def _dock_ui():
+    """workspaceControl 的 uiScript：Maya 建立或重開時（例如重新啟動 Maya）會呼叫。"""
+    import maya.OpenMayaUI as omui1
+    parent = _qt_from_ptr(omui1.MQtUtil.getCurrentParent())
+    if parent is not None:
+        _populate(parent)
+
+
+def _ws_container():
+    import maya.OpenMayaUI as omui1
+    return _qt_from_ptr(omui1.MQtUtil.findControl(WS_CONTROL))
+
+
+def _show_docked():
+    if cmds.workspaceControl(WS_CONTROL, exists=True):
+        cmds.workspaceControl(WS_CONTROL, e=True, visible=True)
+        container = _ws_container()
+        if container is None:
+            raise RuntimeError(u"找不到停靠面板")
+        win = _populate(container)
+    else:
+        kw = dict(label=u"RetopoKit", retain=False, initialWidth=400, minimumWidth=320,
+                  widthProperty="preferred",
+                  uiScript="import retopokit\nretopokit._dock_ui()")
+        target = None
+        for name in _DOCK_TARGETS:
+            try:
+                if (cmds.workspaceControl(name, exists=True)
+                        and cmds.workspaceControl(name, q=True, visible=True)
+                        and not cmds.workspaceControl(name, q=True, floating=True)):
+                    target = name
+                    break
+            except Exception:
+                pass
+        if target:
+            kw["tabToControl"] = [target, -1]
+        else:
+            kw["dockToMainWindow"] = ["right", False]
+        _WINDOW[0] = None
+        cmds.workspaceControl(WS_CONTROL, **kw)
+        win = _WINDOW[0]
+        if not _alive(win):  # uiScript 沒有自動執行時自己放進去
+            container = _ws_container()
+            if container is None:
+                raise RuntimeError(u"找不到停靠面板")
+            win = _populate(container)
+    try:
+        cmds.workspaceControl(WS_CONTROL, e=True, restore=True)  # 切到 RetopoKit 分頁
+    except Exception:
+        pass
+    return win
+
+
+def _show_floating():
+    _close_old_windows()
     win = RetopoKitWindow(_maya_main_window())
     _WINDOW[0] = win
     win.start_jobs()
     win.refresh_status()
     win.refresh_ref()
     win.show()
+    return win
+
+
+def show(check_update=True, floating=False):
+    """打開 RetopoKit。預設停靠在 Maya 右側面板（和 Modeling Toolkit 同一排分頁）；
+    floating=True 則開成獨立的浮動視窗。"""
+    if not IN_MAYA:
+        raise RuntimeError("RetopoKit 需要在 Maya 裡執行")
+    if QtWidgets is None:
+        raise RuntimeError("找不到 PySide，RetopoKit 需要 Maya 2022 以上")
+    win = None
+    if not floating and wrapInstance is not None:
+        try:
+            win = _show_docked()
+        except Exception as e:
+            cmds.warning(u"[RetopoKit] 無法停靠到右側，改用浮動視窗（%s）" % e)
+            win = None
+    if win is None:
+        if cmds.workspaceControl(WS_CONTROL, exists=True):
+            try:
+                cmds.deleteUI(WS_CONTROL)
+            except Exception:
+                pass
+        win = _show_floating()
     if check_update and _auto_check_enabled():
         check_for_updates(silent=True)
     return win

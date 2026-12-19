@@ -7,8 +7,9 @@
 **方法一：拖曳安裝（推薦）**
 
 1. 解壓縮，`retopokit.py` 和 `install_retopokit.py` 要放在同一個資料夾。
-2. 打開 Maya，把 `install_retopokit.py` 拖進 3D 視窗。
-3. 工具架上會多一個「Retopo」按鈕，之後按它就能開啟。
+2. 打開 Maya，把 `install_retopokit.py` 拖進中間顯示模型的 3D 畫面（Viewport）。
+3. RetopoKit 會停靠在右側面板，和 Modeling Toolkit、Channel Box 同一排分頁；Poly Modeling 工具架上會多一個「Retopo」按鈕，關掉後按它就能再打開。
+4. 想要獨立浮動視窗：直接把分頁標籤拖出來，或執行 `retopokit.show(floating=True)`。
 
 **方法二：手動**
 
