@@ -1,5 +1,5 @@
 Icons from Master Icons (https://github.com/master-co/icons), soft style.
-cylinder, spline, scale, layout-template are Master redraws after Lucide (ISC);
+cylinder, spline, scale, layout-template, scan-face are Master redraws after Lucide (ISC);
 vector-square, flip-horizontal are Master redraws after Tabler Icons (MIT).
 
 === Master Icons ===

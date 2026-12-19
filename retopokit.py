@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -79,6 +79,11 @@ SETTINGS = {
     "ref_detect": True,     # 自動偵測圖上角色範圍
     "sil_alpha": 0.35,      # 剪影透明度
     "ref_lock": True,       # 參考圖鎖定（點不到）
+    "normal_strength": 1.0, # 球形法線強度（0 = 原本法線，1 = 完全球形）
+    "bang_offset": 0.0,     # 瀏海陰影往臉推多少（0 = 自動）
+    "outline_width": 0.0,   # 描邊粗細（0 = 自動）
+    "sac_amp": 2.0,         # 眼球微動幅度（度）
+    "sac_rate": 0.7,        # 每秒大約跳幾次
 }
 
 
@@ -737,6 +742,46 @@ def read_sourceimages_rule(project_root):
     return "sourceimages"
 
 
+def ellipsoid_normals(points, inv_matrix_rows, normals=None, strength=1.0):
+    """球形法線：把每個點換到單位球空間，球面法線再轉回世界空間。
+    points：[(x,y,z)]；inv_matrix_rows：法線球世界矩陣的反矩陣（4x4，Maya 列向量慣例）；
+    normals：原本法線（用來和球形法線混合）。回傳 [(nx,ny,nz)]。"""
+    m = inv_matrix_rows
+    out = []
+    for k, p in enumerate(points):
+        # 點換到球的區域空間（p * M^-1）
+        lx = p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0]
+        ly = p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1]
+        lz = p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2]
+        # 法線用反轉置矩陣：n * (M^-1)^T
+        nx = lx * m[0][0] + ly * m[0][1] + lz * m[0][2]
+        ny = lx * m[1][0] + ly * m[1][1] + lz * m[1][2]
+        nz = lx * m[2][0] + ly * m[2][1] + lz * m[2][2]
+        n = v_norm((nx, ny, nz))
+        if normals is not None and strength < 1.0:
+            n = v_norm(v_lerp(normals[k], n, strength))
+        out.append(n)
+    return out
+
+
+def saccade_expression(obj, seed, amp, rate):
+    """眼球微動的 MEL 表達式：每段時間跳到一個新的小角度並停住（快速跳、慢慢停）。
+    用 rotateAxis，不會蓋掉控制器原本的旋轉動畫；rkSaccade 屬性（0～1）可以 key 來開關。"""
+    return (
+        "float $w = {o}.rkSaccade;\n"
+        "float $t = time * {r} + {s};\n"
+        "float $k = floor($t);\n"
+        "float $f = $t - $k;\n"
+        "float $b = smoothstep(0, 0.12, $f);\n"
+        "float $py = noise($k - 1 + {s}) * {a};\n"
+        "float $cy = noise($k + {s}) * {a};\n"
+        "float $px = noise(($k - 1) * 1.7 + {s} + 31) * {a} * 0.6;\n"
+        "float $cx = noise($k * 1.7 + {s} + 31) * {a} * 0.6;\n"
+        "{o}.rotateAxisY = ($py + ($cy - $py) * $b) * $w;\n"
+        "{o}.rotateAxisX = ($px + ($cx - $px) * $b) * $w;\n"
+    ).format(o=obj, s=float(seed), a=float(amp), r=float(rate))
+
+
 def straighten_uvs(pos):
     """把一串 UV 對齊成一條水平或垂直的直線（依範圍較大的方向）。"""
     if len(pos) < 2:
@@ -905,6 +950,7 @@ class _State(object):
         self.stroke = []
         self.checker_restore = {}
         self.sil_restore = {}
+        self.normal_targets = []
         self.ref_project = None   # 三視圖圖片要放的專案（None = Maya 目前專案）
 
 
@@ -2008,6 +2054,307 @@ def silhouette_alpha(value):
 
 
 # ---------------------------------------------------------------------------
+# 二次元工具
+# ---------------------------------------------------------------------------
+NORMAL_SPHERE = "retopoKit_normalSphere"
+BANG_MAT = "retopoKit_bangShadow_MAT"
+OUTLINE_MAT = "retopoKit_outline_MAT"
+OUTLINE_GRP = "retopoKit_outline_GRP"
+
+
+def _selected_meshes(exclude_prefix="retopoKit_"):
+    out = []
+    for o in cmds.ls(selection=True, objectsOnly=True) or []:
+        if cmds.nodeType(o) == "mesh":
+            o = (cmds.listRelatives(o, parent=True) or [o])[0]
+        if _mesh_shape(o) and not o.split("|")[-1].startswith(exclude_prefix) and o not in out:
+            out.append(o)
+    return out
+
+
+def _skin_cluster(obj):
+    try:
+        sc = mel.eval('findRelatedSkinCluster "%s"' % obj)
+        return sc or None
+    except Exception:
+        return None
+
+
+def _copy_skin(src, dst):
+    """把 src 的蒙皮權重複製到 dst（dst 綁到同一組骨頭）。"""
+    sc = _skin_cluster(src)
+    if not sc:
+        return False
+    infl = cmds.skinCluster(sc, q=True, influence=True) or []
+    if not infl:
+        return False
+    new_sc = cmds.skinCluster(infl, dst, toSelectedBones=True, name=dst.split("|")[-1] + "_skin")[0]
+    cmds.copySkinWeights(sourceSkin=sc, destinationSkin=new_sc, noMirror=True,
+                         surfaceAssociation="closestPoint",
+                         influenceAssociation=["oneToOne", "closestJoint"])
+    return True
+
+
+def _bake_history(obj):
+    """凍結法線等修改：有蒙皮就只烘焙變形器前的歷史，避免把綁定刪掉。"""
+    if _skin_cluster(obj):
+        cmds.bakePartialHistory(obj, prePostDeformers=True)
+    else:
+        cmds.delete(obj, constructionHistory=True)
+
+
+# -- 2. 球形法線 ---------------------------------------------------------------
+def normal_sphere_create(*_):
+    objs = _selected_meshes()
+    if not objs:
+        _warn(u"先選頭髮（或臉）的網格")
+        return
+    bb = cmds.exactWorldBoundingBox(objs)
+    cx, cy, cz = (bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2, (bb[2] + bb[5]) / 2
+    rx, ry, rz = (bb[3] - bb[0]) / 2, (bb[4] - bb[1]) / 2, (bb[5] - bb[2]) / 2
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_normalSphere")
+    try:
+        if cmds.objExists(NORMAL_SPHERE):
+            cmds.delete(NORMAL_SPHERE)
+        sph = cmds.polySphere(radius=1, subdivisionsX=32, subdivisionsY=24,
+                              name=NORMAL_SPHERE, constructionHistory=False)[0]
+        cmds.xform(sph, worldSpace=True, translation=(cx, cy - ry * 0.1, cz))
+        cmds.setAttr(sph + ".scale", rx * 0.9, ry * 0.9, rz * 0.9, type="double3")
+        shape = cmds.listRelatives(sph, shapes=True)[0]
+        cmds.setAttr(shape + ".overrideEnabled", 1)
+        cmds.setAttr(shape + ".overrideShading", 0)   # 只顯示線框
+        cmds.setAttr(shape + ".overrideColor", 17)
+        cmds.setAttr(shape + ".primaryVisibility", 0)
+        cmds.select(sph, replace=True)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    STATE.normal_targets = objs
+    _info(u"法線球已建立（黃色線框）。移動、縮放讓它像一顆頭，再按「套用球形法線」")
+
+
+def normal_sphere_apply(*_):
+    if not cmds.objExists(NORMAL_SPHERE):
+        _warn(u"先選頭髮按「建立法線球」")
+        return
+    objs = [o for o in _selected_meshes() if o != NORMAL_SPHERE] or \
+        [o for o in getattr(STATE, "normal_targets", []) if cmds.objExists(o)]
+    if not objs:
+        _warn(u"選要套用的頭髮網格（或先用「建立法線球」）")
+        return
+    m = _dag(NORMAL_SPHERE).inclusiveMatrix().inverse()
+    rows = [[m.getElement(i, j) for j in range(4)] for i in range(4)]
+    strength = float(SETTINGS["normal_strength"])
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_sphereNormals")
+    cmds.waitCursor(state=True)
+    try:
+        total = 0
+        for o in objs:
+            fn = om.MFnMesh(_dag(_mesh_shape(o)))
+            pts = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+            orig = None
+            if strength < 1.0:
+                orig = [(n.x, n.y, n.z) for n in fn.getVertexNormals(False, om.MSpace.kWorld)]
+            nrm = ellipsoid_normals(pts, rows, orig, strength)
+            for i, n in enumerate(nrm):
+                cmds.polyNormalPerVertex("%s.vtx[%d]" % (o, i), xyz=n)
+            total += len(nrm)
+    finally:
+        cmds.waitCursor(state=False)
+        cmds.undoInfo(closeChunk=True)
+    _info(u"已套用球形法線（%d 個點）。之後如果再改網格，法線可能要重套" % total)
+
+
+def normal_reset(*_):
+    objs = [o for o in _selected_meshes() if o != NORMAL_SPHERE]
+    if not objs:
+        _warn(u"選要還原法線的網格")
+        return
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_resetNormals")
+    try:
+        for o in objs:
+            cmds.polyNormalPerVertex(o + ".vtx[*]", unFreezeNormal=True)
+            cmds.polySoftEdge(o, angle=180, constructionHistory=False)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    _info(u"已還原成平滑的原本法線")
+
+
+# -- 3. 瀏海陰影面片 -----------------------------------------------------------
+def _bang_sg():
+    if not cmds.objExists(BANG_MAT):
+        m = cmds.shadingNode("surfaceShader", asShader=True, name=BANG_MAT)
+        cmds.setAttr(m + ".outColor", 0.45, 0.28, 0.32, type="double3")
+        cmds.setAttr(m + ".outTransparency", 0.45, 0.45, 0.45, type="double3")
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=BANG_MAT + "SG")
+        cmds.connectAttr(m + ".outColor", sg + ".surfaceShader", force=True)
+    return (cmds.listConnections(BANG_MAT + ".outColor", type="shadingEngine") or [None])[0]
+
+
+def bang_shadow(*_):
+    faces = cmds.filterExpand(selectionMask=34, expand=True) or []
+    if not faces:
+        _warn(u"切到「面」模式，選瀏海要投影在臉上的那些面")
+        return
+    obj = faces[0].split(".")[0]
+    if cmds.nodeType(obj) == "mesh":
+        obj = cmds.listRelatives(obj, parent=True)[0]
+    keep = set()
+    for f in faces:
+        m = _IDX_RE.search(f)
+        if m and f.split(".")[0].split("|")[-1] in (obj.split("|")[-1], _mesh_shape(obj).split("|")[-1]):
+            keep.add(int(m.group(1)))
+    bb = cmds.exactWorldBoundingBox(obj)
+    diag = math.sqrt((bb[3] - bb[0]) ** 2 + (bb[4] - bb[1]) ** 2 + (bb[5] - bb[2]) ** 2)
+    off = float(SETTINGS["bang_offset"]) or diag * 0.02
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_bangShadow")
+    try:
+        dup = cmds.duplicate(obj, name=obj.split("|")[-1] + "_bangShadow")[0]
+        cmds.delete(dup, constructionHistory=True)
+        for sh in cmds.listRelatives(dup, shapes=True, fullPath=True) or []:
+            if cmds.getAttr(sh + ".intermediateObject"):
+                cmds.delete(sh)
+        n = cmds.polyEvaluate(dup, face=True)
+        drop = ["%s.f[%d]" % (dup, i) for i in range(n) if i not in keep]
+        if drop:
+            cmds.delete(drop)
+        cmds.polySoftEdge(dup, angle=180, constructionHistory=False)
+        cmds.polyMoveVertex(dup + ".vtx[*]", localTranslateZ=-off, constructionHistory=False)
+        cmds.sets(dup, edit=True, forceElement=_bang_sg())
+        try:
+            cmds.parent(dup, world=True)
+        except Exception:
+            pass
+        skinned = _copy_skin(obj, dup)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    cmds.select(dup, replace=True)
+    if skinned:
+        _info(u"瀏海陰影面片已建立，也綁到和頭髮同樣的骨頭了（建議在綁定姿勢下做）")
+    else:
+        _info(u"瀏海陰影面片已建立。之後頭髮綁好骨頭時，把它綁到同一根骨頭，就會一起動")
+
+
+# -- 4. 描邊外殼 ---------------------------------------------------------------
+def _outline_sg():
+    if not cmds.objExists(OUTLINE_MAT):
+        m = cmds.shadingNode("surfaceShader", asShader=True, name=OUTLINE_MAT)
+        cmds.setAttr(m + ".outColor", 0.08, 0.06, 0.07, type="double3")
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=OUTLINE_MAT + "SG")
+        cmds.connectAttr(m + ".outColor", sg + ".surfaceShader", force=True)
+    return (cmds.listConnections(OUTLINE_MAT + ".outColor", type="shadingEngine") or [None])[0]
+
+
+def outline_create(*_):
+    objs = _selected_meshes()
+    if not objs:
+        _warn(u"先選要加描邊的模型")
+        return
+    made = []
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_outline")
+    try:
+        if not cmds.objExists(OUTLINE_GRP):
+            cmds.group(empty=True, name=OUTLINE_GRP)
+        for o in objs:
+            bb = cmds.exactWorldBoundingBox(o)
+            diag = math.sqrt((bb[3] - bb[0]) ** 2 + (bb[4] - bb[1]) ** 2 + (bb[5] - bb[2]) ** 2)
+            width = float(SETTINGS["outline_width"]) or diag * 0.004
+            name = o.split("|")[-1] + "_outline"
+            if cmds.objExists(name):
+                cmds.delete(name)
+            dup = cmds.duplicate(o, name=name)[0]
+            cmds.delete(dup, constructionHistory=True)
+            for sh in cmds.listRelatives(dup, shapes=True, fullPath=True) or []:
+                if cmds.getAttr(sh + ".intermediateObject"):
+                    cmds.delete(sh)
+            cmds.polySoftEdge(dup, angle=180, constructionHistory=False)
+            cmds.polyMoveVertex(dup + ".vtx[*]", localTranslateZ=width, constructionHistory=False)
+            cmds.polyNormal(dup, normalMode=0, userNormalMode=0, constructionHistory=False)
+            shape = _mesh_shape(dup)
+            cmds.setAttr(shape + ".backfaceCulling", 3)   # 3 = Full：只看得到朝向鏡頭的面
+            cmds.setAttr(shape + ".castsShadows", 0)
+            cmds.setAttr(shape + ".receiveShadows", 0)
+            cmds.sets(dup, edit=True, forceElement=_outline_sg())
+            if not cmds.attributeQuery("rkOutlineOf", node=dup, exists=True):
+                cmds.addAttr(dup, longName="rkOutlineOf", dataType="string")
+            cmds.setAttr(dup + ".rkOutlineOf", o, type="string")
+            dup = cmds.parent(dup, OUTLINE_GRP)[0]
+            _copy_skin(o, dup)
+            made.append(dup)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    cmds.select(objs, replace=True)
+    _info(u"已加上 %d 個描邊外殼（在 %s 裡）。看不到的話，確認視窗是 Viewport 2.0" % (len(made), OUTLINE_GRP))
+
+
+def outline_remove(*_):
+    if cmds.objExists(OUTLINE_GRP):
+        cmds.delete(OUTLINE_GRP)
+        _info(u"已移除所有描邊外殼")
+    else:
+        _warn(u"沒有描邊外殼可以移除")
+
+
+def outline_color(rgb):
+    if cmds.objExists(OUTLINE_MAT):
+        cmds.setAttr(OUTLINE_MAT + ".outColor", rgb[0], rgb[1], rgb[2], type="double3")
+
+
+# -- 5. 眼球微動 ---------------------------------------------------------------
+def saccade_add(*_):
+    import random
+    objs = [o for o in (cmds.ls(selection=True, type="transform") or [])]
+    if not objs:
+        _warn(u"先選眼睛的控制器或骨頭（兩隻眼睛一起選，會同步跳動）")
+        return
+    seed = round(random.uniform(1, 999), 2)
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_saccade")
+    try:
+        for o in objs:
+            short = re.sub(r"[^A-Za-z0-9_]", "_", o.split("|")[-1])
+            expr = "retopoKit_saccade_" + short
+            if cmds.objExists(expr):
+                cmds.delete(expr)
+            if not cmds.attributeQuery("rkSaccade", node=o, exists=True):
+                cmds.addAttr(o, longName="rkSaccade", niceName=u"眼球微動", attributeType="double",
+                             minValue=0, maxValue=1, defaultValue=1, keyable=True)
+            for ax in "XY":
+                cmds.setAttr("%s.rotateAxis%s" % (o, ax), lock=False)
+            cmds.expression(name=expr, string=saccade_expression(o, seed,
+                            SETTINGS["sac_amp"], SETTINGS["sac_rate"]), alwaysEvaluate=True)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    _info(u"已加上眼球微動（%d 個）。播放動畫就看得到；物件上的「眼球微動」屬性可以 key 0～1 來開關" % len(objs))
+
+
+def saccade_remove(*_):
+    exprs = cmds.ls("retopoKit_saccade_*", type="expression") or []
+    sel = set(cmds.ls(selection=True, type="transform", long=True) or [])
+
+    def targets(e):
+        outs = cmds.listConnections(e, source=False, destination=True, type="transform") or []
+        return set(cmds.ls(outs, long=True) or [])
+    if sel:
+        exprs = [e for e in exprs if targets(e) & sel]
+    if not exprs:
+        _warn(u"沒有找到眼球微動")
+        return
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_saccadeRemove")
+    try:
+        for e in exprs:
+            tg = targets(e)
+            cmds.delete(e)
+            for t in tg:
+                for ax in "XY":
+                    try:
+                        cmds.setAttr("%s.rotateAxis%s" % (t, ax), 0)
+                    except Exception:
+                        pass
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    _info(u"已移除 %d 個眼球微動" % len(exprs))
+
+
+# ---------------------------------------------------------------------------
 # 拆 UV
 # ---------------------------------------------------------------------------
 def _ensure_unfold3d():
@@ -2595,6 +2942,26 @@ MASTER_ICONS = {
 "16": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M9 4.3333L10 3.3333C11.0125 2.3208 12.6541 2.3208 13.6667 3.3333C14.6792 4.3459 14.6792 5.9875 13.6667 7L11.6667 9C10.6541 10.0125 9.0125 10.0125 8 9\"/><path d=\"M9 4.3333L10 3.3333C11.0125 2.3208 12.6541 2.3208 13.6667 3.3333C14.6792 4.3459 14.6792 5.9875 13.6667 7L11.6667 9C10.6541 10.0125 9.0125 10.0125 8 9\" transform=\"rotate(180 8 8)\"/></svg>",
 "20": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M11.25 5.4167L12.5 4.1667C13.7657 2.901 15.8177 2.901 17.0833 4.1667C18.349 5.4323 18.349 7.4843 17.0833 8.75L14.5833 11.25C13.3177 12.5157 11.2657 12.5157 10 11.25\"/><path d=\"M11.25 5.4167L12.5 4.1667C13.7657 2.901 15.8177 2.901 17.0833 4.1667C18.349 5.4323 18.349 7.4843 17.0833 8.75L14.5833 11.25C13.3177 12.5157 11.2657 12.5157 10 11.25\" transform=\"rotate(180 10 10)\"/></svg>",
 "24": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M13.5 6.5L15 5C16.5188 3.4812 18.9812 3.4812 20.5 5C22.0188 6.5188 22.0188 8.9812 20.5 10.5L17.5 13.5C15.9812 15.0188 13.5188 15.0188 12 13.5\"/><path d=\"M13.5 6.5L15 5C16.5188 3.4812 18.9812 3.4812 20.5 5C22.0188 6.5188 22.0188 8.9812 20.5 10.5L17.5 13.5C15.9812 15.0188 13.5188 15.0188 12 13.5\" transform=\"rotate(180 12 12)\"/></svg>"
+},
+"normalsphere": {
+"16": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><circle cx=\"8\" cy=\"8\" r=\"6\"/><path d=\"M8.7707 2.0497A6.0005 6.0005 0 0 0 7.2293 2.0497Q6.1162 3.1938 5.4813 4.6077Q4.8542 6.0044 4.7648 7.5H2.0209A5.9913 5.9913 0 0 0 2.0209 8.5H4.7648Q4.8542 9.9956 5.4813 11.3923Q6.1162 12.8062 7.2293 13.9503A6.0005 6.0005 0 0 0 8.7707 13.9503Q9.8838 12.8062 10.5187 11.3923Q11.1458 9.9956 11.2352 8.5H13.9791A5.9913 5.9913 0 0 0 13.9791 7.5H11.2352Q11.1458 6.0044 10.5187 4.6077Q9.8838 3.1938 8.7707 2.0497ZM9.6064 5.0173Q10.1455 6.2181 10.2331 7.5H5.7669Q5.8545 6.2181 6.3936 5.0173Q6.971 3.7314 8 2.6921Q9.029 3.7314 9.6064 5.0173ZM6.3936 10.9827Q5.8545 9.7819 5.7669 8.5H10.2331Q10.1455 9.7819 9.6064 10.9827Q9.029 12.2686 8 13.3079Q6.971 12.2686 6.3936 10.9827Z\" fill=\"currentColor\" stroke=\"none\" fill-rule=\"evenodd\"/></svg>",
+"20": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><circle cx=\"10\" cy=\"10\" r=\"7.5\"/><path d=\"M10.9634 2.5621A7.504 7.504 0 0 0 9.0366 2.5621Q7.6452 3.9922 6.8517 5.7596Q6.0678 7.5056 5.9561 9.375H2.5261A7.4963 7.4963 0 0 0 2.5261 10.625H5.9561Q6.0678 12.4944 6.8517 14.2404Q7.6452 16.0078 9.0366 17.4378A7.492 7.492 0 0 0 10.9634 17.4378Q12.3547 16.0078 13.1483 14.2404Q13.9322 12.4944 14.0439 10.625H17.4739A7.4963 7.4963 0 0 0 17.4739 9.375H14.0439Q13.9322 7.5056 13.1483 5.7596Q12.3547 3.9922 10.9634 2.5621ZM12.0079 6.2716Q12.6818 7.7726 12.7913 9.375H7.2087Q7.3182 7.7726 7.9921 6.2716Q8.7137 4.6643 10 3.3652Q11.2863 4.6643 12.0079 6.2716ZM7.9921 13.7284Q7.3182 12.2274 7.2087 10.625H12.7913Q12.6818 12.2274 12.0079 13.7284Q11.2863 15.3357 10 16.6348Q8.7137 15.3357 7.9921 13.7284Z\" fill=\"currentColor\" stroke=\"none\" fill-rule=\"evenodd\"/></svg>",
+"24": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M13.1526 3.071A9.0012 9.0012 0 0 0 10.8474 3.071Q9.1753 4.7885 8.222 6.9116Q7.2814 9.0067 7.1473 11.25H3.031A9.0881 9.0881 0 0 0 3.031 12.75H7.1473Q7.2814 14.9933 8.222 17.0884Q9.1753 19.2116 10.8474 20.9291A9.0133 9.0133 0 0 0 13.1526 20.9291Q14.8247 19.2116 15.778 17.0884Q16.7186 14.9933 16.8527 12.75H20.9689A9.059 9.059 0 0 0 20.9689 11.25H16.8527Q16.7186 9.0067 15.778 6.9116Q14.8247 4.7885 13.1526 3.071ZM14.4095 7.5259Q15.2182 9.3271 15.3495 11.25H8.6505Q8.7818 9.3271 9.5905 7.5259Q10.4565 5.5971 12 4.0382Q13.5435 5.5971 14.4095 7.5259ZM9.5905 16.4741Q8.7818 14.6729 8.6505 12.75H15.3495Q15.2182 14.6729 14.4095 16.4741Q13.5435 18.4028 12 19.9619Q10.4565 18.4028 9.5905 16.4741Z\" fill=\"currentColor\" stroke=\"none\" fill-rule=\"evenodd\"/></svg>"
+},
+"bang": {
+"16": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><rect x=\"2\" y=\"2.6667\" width=\"12\" height=\"10.6667\" rx=\"1\"/><circle cx=\"8\" cy=\"8\" r=\"2.25\"/></svg>",
+"20": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><rect x=\"2.5\" y=\"3.3333\" width=\"15\" height=\"13.3333\" rx=\"1.25\"/><circle cx=\"10\" cy=\"10\" r=\"3\"/></svg>",
+"24": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"1.5\"/><circle cx=\"12\" cy=\"12\" r=\"3.75\"/></svg>"
+},
+"outline": {
+"16": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M2.3611 2.1111L10.5683 4.6364A0.2 0.2 0 0 1 10.6992 4.7643L11.9609 8.5494A0.2 0.2 0 0 1 11.9126 8.7541L8.7541 11.9126A0.2 0.2 0 0 1 8.5494 11.9609L4.7643 10.6992A0.2 0.2 0 0 1 4.6364 10.5683L2.1111 2.3611A0.2 0.2 0 0 1 2.3611 2.1111Z\"/><path d=\"M8.6667 12L10.1717 13.505A0.7 0.7 0 0 0 11.1617 13.505L13.505 11.1617A0.7 0.7 0 0 0 13.505 10.1717L12 8.6667\"/><circle cx=\"7.3333\" cy=\"7.3333\" r=\"1.3333\"/><path d=\"M2.3333 2.3333L6.2667 6.2667\"/></svg>",
+"20": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M2.8611 2.6111L13.2349 5.803A0.2 0.2 0 0 1 13.3658 5.9309L14.9609 10.716A0.2 0.2 0 0 1 14.9126 10.9207L10.9207 14.9126A0.2 0.2 0 0 1 10.716 14.9609L5.9309 13.3658A0.2 0.2 0 0 1 5.803 13.2349L2.6111 2.8611A0.2 0.2 0 0 1 2.8611 2.6111Z\"/><path d=\"M10.8333 15L12.8383 17.005A0.7 0.7 0 0 0 13.8283 17.005L17.005 13.8283A0.7 0.7 0 0 0 17.005 12.8383L15 10.8333\"/><circle cx=\"9.1667\" cy=\"9.1667\" r=\"1.9167\"/><path d=\"M2.9167 2.9167L7.8333 7.8333\"/></svg>",
+"24": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M3.3611 3.1111L15.9016 6.9697A0.2 0.2 0 0 1 16.0325 7.0976L17.9609 12.8827A0.2 0.2 0 0 1 17.9126 13.0874L13.0874 17.9126A0.2 0.2 0 0 1 12.8827 17.9609L7.0976 16.0325A0.2 0.2 0 0 1 6.9697 15.9016L3.1111 3.3611A0.2 0.2 0 0 1 3.3611 3.1111Z\"/><path d=\"M13 18L15.505 20.505A0.7 0.7 0 0 0 16.495 20.505L20.505 16.495A0.7 0.7 0 0 0 20.505 15.505L18 13\"/><circle cx=\"11\" cy=\"11\" r=\"2.3\"/><path d=\"M3.5 3.5L9.4 9.4\"/></svg>"
+},
+"saccade": {
+"16": "<!--\nISC License\n\nCopyright (c) 2026 Lucide Icons and Contributors\n\nPermission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted, provided that the above\ncopyright notice and this permission notice appear in all copies.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES\nWITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF\nMERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR\nANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES\nWHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN\nACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF\nOR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.\n-->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M2 4.6667L2 3A1 1 0 0 1 3 2L4.6667 2\"/><path d=\"M11.3333 2L13 2A1 1 0 0 1 14 3L14 4.6667\"/><path d=\"M14 11.3333L14 13A1 1 0 0 1 13 14L11.3333 14\"/><path d=\"M4.6667 14L3 14A1 1 0 0 1 2 13L2 11.3333\"/><circle cx=\"6\" cy=\"6\" r=\"0.65\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"10\" cy=\"6\" r=\"0.65\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M5.3333 9.3333C6 10.2222 6.8889 10.6667 8 10.6667C9.1111 10.6667 10 10.2222 10.6667 9.3333\"/></svg>",
+"20": "<!--\nISC License\n\nCopyright (c) 2026 Lucide Icons and Contributors\n\nPermission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted, provided that the above\ncopyright notice and this permission notice appear in all copies.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES\nWITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF\nMERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR\nANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES\nWHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN\nACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF\nOR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.\n-->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M2.5 5.8333L2.5 3.75A1.25 1.25 0 0 1 3.75 2.5L5.8333 2.5\"/><path d=\"M14.1667 2.5L16.25 2.5A1.25 1.25 0 0 1 17.5 3.75L17.5 5.8333\"/><path d=\"M17.5 14.1667L17.5 16.25A1.25 1.25 0 0 1 16.25 17.5L14.1667 17.5\"/><path d=\"M5.8333 17.5L3.75 17.5A1.25 1.25 0 0 1 2.5 16.25L2.5 14.1667\"/><circle cx=\"7.5\" cy=\"7.5\" r=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"12.5\" cy=\"7.5\" r=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M6.6667 11.6667C7.5 12.7777 8.6111 13.3333 10 13.3333C11.3889 13.3333 12.5 12.7777 13.3333 11.6667\"/></svg>",
+"24": "<!--\nISC License\n\nCopyright (c) 2026 Lucide Icons and Contributors\n\nPermission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted, provided that the above\ncopyright notice and this permission notice appear in all copies.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES\nWITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF\nMERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR\nANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES\nWHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN\nACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF\nOR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.\n-->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-miterlimit=\"3\"><path d=\"M3 7L3 4.5A1.5 1.5 0 0 1 4.5 3L7 3\"/><path d=\"M17 3L19.5 3A1.5 1.5 0 0 1 21 4.5L21 7\"/><path d=\"M21 17L21 19.5A1.5 1.5 0 0 1 19.5 21L17 21\"/><path d=\"M7 21L4.5 21A1.5 1.5 0 0 1 3 19.5L3 17\"/><circle cx=\"9\" cy=\"9\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"15\" cy=\"9\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M8 14C9 15.3333 10.3333 16 12 16C13.6667 16 15 15.3333 16 14\"/></svg>"
 }
 }
 
@@ -3276,6 +3643,7 @@ if QtWidgets is not None:
             self.tabs.addTab(self._scroll(self._ref_tab()), u"三視圖")
             self.tabs.addTab(self._scroll(self._retopo_tab()), u"重拓樸")
             self.tabs.addTab(self._scroll(self._uv_tab()), u"拆 UV")
+            self.tabs.addTab(self._scroll(self._toon_tab()), u"二次元")
             self.tabs.addTab(self._scroll(self._settings_tab()), u"設定")
             self.tabs.currentChanged.connect(lambda i: self.refresh_uv() if i == 2 else self.refresh_ref() if i == 0 else None)
             lay.addWidget(self.tabs, 1)
@@ -3468,6 +3836,64 @@ if QtWidgets is not None:
                     thumb.setPixmap(QtGui.QPixmap())
                     thumb.setText(u"沒有圖")
                     name.setText(u"還沒選圖片")
+
+        # -- 二次元分頁 ------------------------------------------------------
+        def _toon_tab(self):
+            w, lay = self._page()
+            lay.addWidget(_label(u"讓模型在 Maya 裡就有動畫感：照建模順序由上往下做", "rkHint", wrap=True))
+
+            lay.addSpacing(4)
+            lay.addWidget(StepHeader(1, u"球形法線", u"讓頭髮的天使環高光、臉部陰影像原畫一樣整齊"))
+            lay.addWidget(_hrow(32, _action("normalsphere", u"建立法線球", u"選頭髮或臉，產生一顆可以移動縮放的橢圓球", normal_sphere_create),
+                                _action("snap", u"套用球形法線", u"把法線球的方向轉到選取（或剛才）的網格上", normal_sphere_apply)))
+            self.sld_ns = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            self.sld_ns.setRange(0, 100)
+            self.sld_ns.setValue(int(SETTINGS["normal_strength"] * 100))
+            self.sld_ns.valueChanged.connect(lambda v: SETTINGS.__setitem__("normal_strength", v / 100.0))
+            b_rn = QtWidgets.QPushButton(u"還原法線")
+            b_rn.setToolTip(u"清掉自訂法線，回到平滑的原本法線")
+            b_rn.clicked.connect(lambda *_: normal_reset())
+            lay.addWidget(_hrow(32, _label(u"原本", "rkHint"), self.sld_ns, _label(u"球形", "rkHint"), 8, b_rn))
+
+            lay.addSpacing(8)
+            lay.addWidget(StepHeader(2, u"瀏海陰影面片", u"瀏海投在臉上那片清晰的陰影：複製一片往臉推，跟著瀏海一起動"))
+            self.spin_bang = _spin(SETTINGS["bang_offset"], 0.0, 1e6, 0.01, 4)
+            self.spin_bang.setSpecialValueText(u"自動")
+            self.spin_bang.valueChanged.connect(lambda v: SETTINGS.__setitem__("bang_offset", v))
+            lay.addWidget(_hrow(32, _action("bang", u"建立瀏海陰影", u"切到面模式，選瀏海要投影的面再按；頭髮有綁骨頭會自動複製權重", bang_shadow)))
+            lay.addWidget(_hrow(32, _label(u"往臉推多少"), self.spin_bang, "stretch"))
+
+            lay.addSpacing(8)
+            lay.addWidget(StepHeader(3, u"描邊外殼", u"複製模型、往外推一點、翻面塗黑，做出動畫的輪廓線"))
+            self.spin_ol = _spin(SETTINGS["outline_width"], 0.0, 1e6, 0.001, 4)
+            self.spin_ol.setSpecialValueText(u"自動")
+            self.spin_ol.valueChanged.connect(lambda v: SETTINGS.__setitem__("outline_width", v))
+            b_olc = QtWidgets.QPushButton(u"線條顏色")
+            b_olc.clicked.connect(self._pick_outline_color)
+            b_olr = QtWidgets.QPushButton(u"全部移除")
+            b_olr.clicked.connect(lambda *_: outline_remove())
+            lay.addWidget(_hrow(32, _action("outline", u"加上描邊", u"選模型再按；有綁骨頭的話描邊也會一起綁", outline_create)))
+            lay.addWidget(_hrow(32, _label(u"粗細"), self.spin_ol, "stretch", b_olc, b_olr))
+
+            lay.addSpacing(8)
+            lay.addWidget(StepHeader(4, u"眼球微動", u"待機時眼球偶爾小幅跳動，角色就活起來了"))
+            self.spin_amp = _spin(SETTINGS["sac_amp"], 0.1, 30.0, 0.5, 1, u" 度")
+            self.spin_amp.valueChanged.connect(lambda v: SETTINGS.__setitem__("sac_amp", v))
+            self.spin_rate = _spin(SETTINGS["sac_rate"], 0.1, 5.0, 0.1, 1, u" 次/秒")
+            self.spin_rate.valueChanged.connect(lambda v: SETTINGS.__setitem__("sac_rate", v))
+            b_sr = QtWidgets.QPushButton(u"移除")
+            b_sr.setToolTip(u"有選物件就只移除選取的；沒選就全部移除")
+            b_sr.clicked.connect(lambda *_: saccade_remove())
+            lay.addWidget(_hrow(32, _action("saccade", u"加上眼球微動", u"選眼睛的控制器或骨頭（兩眼一起選會同步）", saccade_add)))
+            lay.addWidget(_hrow(32, _label(u"幅度"), self.spin_amp, 8, _label(u"頻率"), self.spin_rate, "stretch", b_sr))
+            lay.addWidget(_label(u"加完後物件上會多一個「眼球微動」屬性，key 成 0 就停、1 就動", "rkHint", wrap=True))
+            lay.addStretch(1)
+            return w
+
+        def _pick_outline_color(self):
+            c = QtWidgets.QColorDialog.getColor(QtGui.QColor(20, 15, 18), self, u"描邊顏色")
+            if c.isValid():
+                outline_color((c.redF(), c.greenF(), c.blueF()))
 
         # -- 重拓樸分頁 ------------------------------------------------------
         def _retopo_tab(self):
@@ -3836,7 +4262,7 @@ def show(check_update=True):
 # 第三方授權（圖示）
 # ---------------------------------------------------------------------------
 # Icons from Master Icons (https://github.com/master-co/icons), soft style.
-# cylinder, spline, scale, layout-template are Master redraws after Lucide (ISC);
+# cylinder, spline, scale, layout-template, scan-face are Master redraws after Lucide (ISC);
 # vector-square, flip-horizontal are Master redraws after Tabler Icons (MIT).
 #
 # === Master Icons ===
