@@ -40,7 +40,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -70,6 +70,7 @@ SETTINGS = {
     "uv_seam_split": 0.5,   # 自動切縫碎度 0~1
     "checker_repeat": 16,   # 棋盤格格數
     "uv_equal": True,       # 方正化時邊界點等距
+    "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
 }
 
 
@@ -535,6 +536,90 @@ def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
         if moved < tol:
             break
     return dict((i, cur[i]) for i in pos), None
+
+
+def _even_boundary(loops, pos, face_count):
+    new = {}
+    for loop in loops:
+        n = len(loop)
+        corners = [k for k, vtx in enumerate(loop) if face_count.get(vtx, 0) == 1]
+        if len(corners) >= 2:
+            for c in range(len(corners)):
+                a, b = corners[c], corners[(c + 1) % len(corners)]
+                idx = [(a + j) % n for j in range(((b - a) % n) + 1)]
+                seg = [loop[i] for i in idx]
+                pts = resample_polyline([pos[v] for v in seg], len(seg) - 1, False)
+                if pts:
+                    for v, p in zip(seg, pts):
+                        new[v] = p
+        else:
+            pts = resample_polyline([pos[v] for v in loop], n, True)
+            if pts:
+                for v, p in zip(loop, pts):
+                    new[v] = p
+    return new
+
+
+def even_patch(pos, faces, snap=None, iterations=200, snap_every=10):
+    """平均間距：把一塊選取的面的邊界點沿著邊界平均分布（遇到角就分段），
+    內部用 Laplacian 平均，過程中一直貼回表面。
+    pos：{頂點: (x,y,z)}；faces：每個面的頂點列表。回傳 {頂點: 新位置}。"""
+    face_count = {}
+    for f in faces:
+        for i in set(f):
+            face_count[i] = face_count.get(i, 0) + 1
+    loops = boundary_loops(faces)
+    src = dict(pos)
+    new = {}
+    for _pass in range(4 if snap is not None else 1):  # 重新取樣→貼表面，重複幾次收斂
+        new = _even_boundary(loops, src, face_count)
+        if snap is not None:
+            new = dict((v, snap(p)) for v, p in new.items())
+        src.update(new)
+    new = dict((v, src[v]) for v in new)
+
+    nbrs = {}
+    for (a, b) in uv_edges_from_faces(faces):
+        nbrs.setdefault(a, set()).add(b)
+        nbrs.setdefault(b, set()).add(a)
+    cur = dict(pos)
+    cur.update(new)
+    interior = [v for v in pos if v not in new]
+    for it in range(iterations):
+        for v in interior:
+            nb = nbrs.get(v)
+            if nb:
+                cur[v] = v_mean([cur[j] for j in nb])
+        if snap is not None and (it % snap_every == snap_every - 1 or it == iterations - 1):
+            for v in interior:
+                cur[v] = snap(cur[v])
+    return dict((v, cur[v]) for v in pos)
+
+
+def even_chains(chains, pos):
+    """沿著每一串邊把點平均分布（端點不動）。chains：[(頂點列表, closed)]。"""
+    new = {}
+    for verts, closed in chains:
+        if len(verts) < 3:
+            continue
+        n = len(verts) if closed else len(verts) - 1
+        pts = resample_polyline([pos[v] for v in verts], n, closed)
+        if pts:
+            for v, p in zip(verts, pts):
+                new[v] = p
+    return new
+
+
+def bridge_divisions(chain_a, chain_b, pos):
+    """依兩串邊之間的距離和平均邊長，估計中間要加幾段。"""
+    def edge_len(ch):
+        ls = [v_dist(pos[ch[i]], pos[ch[i + 1]]) for i in range(len(ch) - 1)]
+        return sum(ls) / len(ls) if ls else 0.0
+    avg = (edge_len(chain_a) + edge_len(chain_b)) * 0.5
+    if avg <= 1e-12:
+        return 0
+    gap = v_dist(v_mean([pos[v] for v in chain_a]), v_mean([pos[v] for v in chain_b]))
+    return max(0, int(round(gap / avg)) - 1)
 
 
 def straighten_uvs(pos):
@@ -1159,6 +1244,107 @@ def mirror_x(*_):
     finally:
         cmds.undoInfo(closeChunk=True)
     _info(u"已鏡像到 X 軸另一側")
+
+
+def _selected_edge_ids(mesh):
+    shapes = set(x.split("|")[-1] for x in (cmds.listRelatives(mesh, shapes=True) or []))
+    shapes.add(mesh.split("|")[-1])
+    edges = [e for e in (cmds.filterExpand(selectionMask=32, expand=True) or [])
+             if e.split(".")[0].split("|")[-1] in shapes]
+    out = []
+    for e in edges:
+        m = _IDX_RE.search(e)
+        if m:
+            out.append(int(m.group(1)))
+    return out
+
+
+def _selected_face_ids(mesh):
+    shapes = set(x.split("|")[-1] for x in (cmds.listRelatives(mesh, shapes=True) or []))
+    shapes.add(mesh.split("|")[-1])
+    faces = [f for f in (cmds.filterExpand(selectionMask=34, expand=True) or [])
+             if f.split(".")[0].split("|")[-1] in shapes]
+    out = []
+    for f in faces:
+        m = _IDX_RE.search(f)
+        if m:
+            out.append(int(m.group(1)))
+    return out
+
+
+def bridge(*_):
+    """接橋：選兩串邊（例如兩條帶子相對的邊），中間自動補四邊面並貼回表面。"""
+    surf = _require_surface()
+    mesh = _require_retopo()
+    if not surf or not mesh:
+        return
+    eids = _selected_edge_ids(mesh)
+    if not eids:
+        _warn(u"切到「邊」模式，選兩串要接起來的邊（兩邊的邊數要一樣）")
+        return
+    fn = om.MFnMesh(_dag(_mesh_shape(mesh)))
+    pairs = [tuple(fn.getEdgeVertices(e)) for e in eids]
+    chains = [c for c, closed in chain_segments(pairs)]
+    if len(chains) != 2:
+        _warn(u"要剛好選兩串邊，現在是 %d 串" % len(chains))
+        return
+    if len(chains[0]) != len(chains[1]):
+        _warn(u"兩串邊的點數不一樣（%d 和 %d），接不起來" % (len(chains[0]), len(chains[1])))
+        return
+    pos = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+    div = int(SETTINGS["bridge_div"]) or bridge_divisions(chains[0], chains[1], pos)
+    before = cmds.polyEvaluate(mesh, vertex=True)
+    cmds.undoInfo(openChunk=True, chunkName="retopoKit_bridge")
+    try:
+        edges = ["%s.e[%d]" % (mesh, e) for e in eids]
+        cmds.polyBridgeEdge(edges, divisions=div, constructionHistory=False)
+        after = cmds.polyEvaluate(mesh, vertex=True)
+        new_ids = list(range(before, after))
+        if new_ids:
+            pos2, nbrs, _ = _read_retopo(mesh)
+            moved = relax_positions(pos2, nbrs, new_ids, set(), 10, 0.5, snap=surf.snap)
+            for i in new_ids:
+                if i not in moved:
+                    moved[i] = surf.snap(pos2[i])
+            for i, p in moved.items():
+                cmds.xform("%s.vtx[%d]" % (mesh, i), worldSpace=True, translation=p)
+        cmds.polyMergeVertex(mesh + ".vtx[*]", distance=_merge_dist(), constructionHistory=False)
+    except Exception as e:
+        _warn(u"接橋失敗：%s" % e)
+        return
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    cmds.select(clear=True)
+    _notify("status")
+    _info(u"已接橋，中間加了 %d 段" % div)
+
+
+def spread(*_):
+    """平均間距：選面就整塊平均；選邊就沿著那幾串邊平均。"""
+    surf = _require_surface()
+    mesh = _require_retopo()
+    if not surf or not mesh:
+        return
+    fn = om.MFnMesh(_dag(_mesh_shape(mesh)))
+    pos = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+    fids = _selected_face_ids(mesh)
+    if fids:
+        faces = [list(fn.getPolygonVertices(f)) for f in fids]
+        verts = set(v for f in faces for v in f)
+        new = even_patch(dict((v, pos[v]) for v in verts), faces, snap=surf.snap)
+        what = u"%d 個面" % len(fids)
+    else:
+        eids = _selected_edge_ids(mesh)
+        if not eids:
+            _warn(u"先選一塊面（整塊平均），或選幾串邊（沿著邊平均）")
+            return
+        pairs = [tuple(fn.getEdgeVertices(e)) for e in eids]
+        chains = chain_segments(pairs)
+        new = even_chains(chains, pos)
+        new = dict((v, surf.snap(p)) for v, p in new.items())
+        what = u"%d 串邊" % len(chains)
+    _write_vertices(mesh, new, "retopoKit_spread")
+    _info(u"已平均 %s 的間距" % what)
 
 
 def quad_draw(*_):
@@ -1990,6 +2176,18 @@ def _draw_icon(name, size=28, color=C_TEXT, accent=C_ACCENT):
         poly([(4, 6), (11, 12), (4, 18)], True)
         p.setPen(acc)
         poly([(12, 6), (19, 12), (12, 18)], True)
+    elif name == "bridge":
+        line(3, 5, 3, 19); line(21, 5, 21, 19)
+        p.setPen(acc)
+        for y in (7, 12, 17):
+            line(3, y, 21, y)
+        line(12, 7, 12, 17)
+    elif name == "spread":
+        line(3, 4, 3, 20); line(21, 4, 21, 20)
+        line(7, 4, 7, 20); line(9, 4, 9, 20)
+        p.setPen(acc)
+        line(13, 4, 13, 20); line(17, 4, 17, 20)
+        poly([(5, 12), (8, 12)])
     elif name == "box":
         poly([(4, 8), (9, 4), (15, 7), (20, 5)])
         poly([(4, 19), (10, 16), (15, 20), (20, 17)])
@@ -2401,10 +2599,12 @@ if QtWidgets is not None:
             lay.addWidget(_label(u"整理", "rkSection"))
             g = QtWidgets.QGridLayout()
             g.setSpacing(8)
-            g.addWidget(_action("relax", u"鬆弛", u"把點平均分布並貼回表面；有選點就只動選的", relax), 0, 0)
-            g.addWidget(_action("snap", u"貼回表面", u"把點貼回高模表面；有選點就只動選的", snap_all), 0, 1)
-            g.addWidget(_action("merge", u"合併重疊點", u"焊接距離很近的點", merge_verts), 1, 0)
-            g.addWidget(_action("mirror", u"鏡像 X", u"只做半邊，按這裡鏡像到另一側並在中線縫合", mirror_x), 1, 1)
+            g.addWidget(_action("bridge", u"接橋", u"選兩串邊（例如兩條帶子相對的邊），中間自動補四邊面", bridge), 0, 0)
+            g.addWidget(_action("spread", u"平均間距", u"選一塊面就整塊平均；選幾串邊就沿著邊平均", spread), 0, 1)
+            g.addWidget(_action("relax", u"鬆弛", u"把點平均分布並貼回表面；有選點就只動選的", relax), 1, 0)
+            g.addWidget(_action("snap", u"貼回表面", u"把點貼回高模表面；有選點就只動選的", snap_all), 1, 1)
+            g.addWidget(_action("merge", u"合併重疊點", u"焊接距離很近的點", merge_verts), 2, 0)
+            g.addWidget(_action("mirror", u"鏡像 X", u"只做半邊，按這裡鏡像到另一側並在中線縫合", mirror_x), 2, 1)
             lay.addLayout(g)
 
             self.spin_iter = _spin(SETTINGS["relax_iter"], 1, 200)
@@ -2418,7 +2618,10 @@ if QtWidgets is not None:
             self.spin_merge.valueChanged.connect(lambda v: SETTINGS.__setitem__("merge", v))
             self.spin_center = _spin(SETTINGS["center_tol"], 0.0, 1e6, 0.001, 5)
             self.spin_center.valueChanged.connect(lambda v: SETTINGS.__setitem__("center_tol", v))
-            adv = _form([(u"鬆弛次數", self.spin_iter), (u"鬆弛強度", self.spin_str),
+            self.spin_div = _spin(SETTINGS["bridge_div"], 0, 64)
+            self.spin_div.setSpecialValueText(u"自動")
+            self.spin_div.valueChanged.connect(lambda v: SETTINGS.__setitem__("bridge_div", v))
+            adv = _form([(u"接橋中間段數", self.spin_div), (u"鬆弛次數", self.spin_iter), (u"鬆弛強度", self.spin_str),
                          (u"", self.chk_border), (u"合併距離", self.spin_merge),
                          (u"中線吸附距離", self.spin_center)])
             lay.addWidget(Fold(u"進階參數", adv))

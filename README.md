@@ -1,4 +1,4 @@
-# RetopoKit for Maya v0.3
+# RetopoKit for Maya v0.4
 
 仿 Blender RetopoFlow 的 Maya 重拓樸工具。需要 Maya 2022 以上（Windows／Mac／Linux 都可以）。
 
@@ -35,6 +35,8 @@ retopokit.show()
 | 換新的一串 | — | 換到另一隻腳之前按，下一圈就不會跟前面的接在一起。 |
 | PolyStrips | PolyStrips | 沿著表面拖曳畫一筆，生成一條四邊面帶子。適合眼眶、嘴巴周圍的環狀走線、肩膀、肌肉走向。寬度用「帶子寬度」調。 |
 | Quad Draw | PolyPen／Patches | 把高模設成 Live、開啟 Maya 內建 Quad Draw，用來補帶子之間的空洞、連接各區塊。 |
+| 接橋 | Quad Bridge（Retopo Studio） | 切到邊模式，選兩串要接起來的邊（例如兩條帶子相對的邊、或兩圈 Contours 的邊），中間自動補四邊面並貼回表面。段數預設依距離自動決定，可在進階參數改。兩串的點數要一樣。 |
+| 平均間距 | Quad Spread（Retopo Studio） | 選一塊面：邊界點沿著邊界平均分布（遇到角會分段），內部也平均，整塊變整齊。選幾串邊：只沿著那幾串邊平均，端點不動。 |
 | Relax | Relax | 把網格點平均分布，再貼回高模表面。有選點就只動選的點；勾「固定邊緣的點」時邊界不動。 |
 | Snap | — | 把點全部貼回高模表面（例如手動拉過點之後）。 |
 | 合併重疊的點 | — | 依「合併距離」焊接太近的點。 |
