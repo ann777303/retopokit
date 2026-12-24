@@ -1136,7 +1136,9 @@ class Surface(object):
         self.init_native()
 
     def init_native(self):
-        """建立 Rust 副本。先拿一批點和 Maya 自己的結果比對，距離對得上才使用。"""
+        """建立 Rust 副本。先拿一批點比對：Rust 找到的點要真的在 Maya 的表面上，
+        而且不比 Maya 找到的遠，才會使用。
+        （不要求完全一樣：三軸縮放不同時，Maya 找到的不一定是最近的點。）"""
         core = native_core()
         if not core:
             return
@@ -1150,8 +1152,10 @@ class Surface(object):
         tests = [v_add(self.points[(k * 7919) % n],
                        (d * math.sin(k * 1.7), d * math.sin(k * 2.9 + 1), d * math.sin(k * 4.3 + 2)))
                  for k in range(24)]
+        tol = self.diag * 1e-4
         try:
-            ok = all(abs(v_dist(t, q) - v_dist(t, self._closest_fn(t)[0])) < self.diag * 1e-4
+            ok = all(v_dist(t, q) < v_dist(t, self._closest_fn(t)[0]) + tol
+                     and v_dist(q, self._closest_fn(q)[0]) < tol
                      for t, q in zip(tests, native.closest(tests)))
         except Exception:
             ok = False
@@ -1640,13 +1644,43 @@ def _read_retopo(mesh):
     return pos, nbrs, border
 
 
+def _write_vertices_batch(mesh, new_pos):
+    """用一個 setAttr 寫完全部的點（寫在頂點微調值 pnts，可以復原），比逐點快很多。
+    寫完讀回來核對，不一樣就回傳 False，由呼叫端改成逐點寫。"""
+    try:
+        dag = _dag(_mesh_shape(mesh))
+        shape = dag.fullPathName()
+        inv = dag.inclusiveMatrixInverse()
+        local = om.MFnMesh(dag).getPoints(om.MSpace.kObject)
+        lo, hi = min(new_pos), max(new_pos)
+        attr = "%s.pnts[%d:%d]" % (shape, lo, hi)
+        tweaks = cmds.getAttr(attr)
+        if len(tweaks) != hi - lo + 1:
+            return False
+        flat = []
+        for i, (x, y, z) in enumerate(tweaks, lo):
+            if i in new_pos:
+                p = om.MPoint(*new_pos[i]) * inv
+                x += p.x - local[i].x
+                y += p.y - local[i].y
+                z += p.z - local[i].z
+            flat += (x, y, z)
+        cmds.setAttr(attr, *flat)
+        now = om.MFnMesh(_dag(shape)).getPoints(om.MSpace.kWorld)
+        tol = 1e-5 * max(1.0, max(abs(c) for p in new_pos.values() for c in p))
+        return all(v_dist((now[i].x, now[i].y, now[i].z), p) < tol for i, p in new_pos.items())
+    except Exception:
+        return False
+
+
 def _write_vertices(mesh, new_pos, chunk):
     if not new_pos:
         return
     cmds.undoInfo(openChunk=True, chunkName=chunk)
     try:
-        for i, p in new_pos.items():
-            cmds.xform("%s.vtx[%d]" % (mesh, i), worldSpace=True, translation=p)
+        if not _write_vertices_batch(mesh, new_pos):
+            for i, p in new_pos.items():
+                cmds.xform("%s.vtx[%d]" % (mesh, i), worldSpace=True, translation=p)
     finally:
         cmds.undoInfo(closeChunk=True)
 
@@ -3065,7 +3099,31 @@ def _selected_uv_ids(obj):
     return out or None
 
 
+def _set_uvs_batch(obj, new):
+    """沒有歷史的網格用一個 setAttr 寫完全部的 UV。寫完讀回來核對，不行就回傳 False。"""
+    try:
+        dag = _dag(_mesh_shape(obj))
+        shape = dag.fullPathName()
+        if cmds.listConnections(shape + ".inMesh", source=True, destination=False):
+            return False  # 有歷史時 UV 由前面的節點決定，不能直接改
+        name = cmds.polyUVSet(shape, q=True, currentUVSet=True)[0]
+        index = cmds.polyUVSet(shape, q=True, allUVSetsIndices=True)[
+            cmds.polyUVSet(shape, q=True, allUVSets=True).index(name)]
+        us, vs = om.MFnMesh(dag).getUVs(name)
+        lo, hi = min(new), max(new)
+        flat = []
+        for i in range(lo, hi + 1):
+            flat += new.get(i, (us[i], vs[i]))
+        cmds.setAttr("%s.uvSet[%d].uvSetPoints[%d:%d]" % (shape, index, lo, hi), *flat, type="float2")
+        us, vs = om.MFnMesh(_dag(shape)).getUVs(name)
+        return all(abs(us[i] - u) + abs(vs[i] - v) < 1e-5 for i, (u, v) in new.items())
+    except Exception:
+        return False
+
+
 def _set_uvs(obj, new):
+    if not new or _set_uvs_batch(obj, new):
+        return
     for i, (u, v) in new.items():
         cmds.polyEditUV("%s.map[%d]" % (obj, i), u=u, v=v, relative=False)
 

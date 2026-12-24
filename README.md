@@ -93,7 +93,7 @@ retopokit.show()
 - 沒有 RetopoFlow 那種畫線時的即時網格預覽，放開滑鼠才會生成。
 - PolyStrips 不會自動接上前一條帶子的末端，靠自動焊接或之後用 Quad Draw 接。
 - 鏡像只支援世界 X 軸。
-- 這是在 Maya 外面寫好的，幾何演算法用模擬模型測過，但還沒在真正的 Maya 裡跑過。遇到錯誤請把 Script Editor 裡的紅字貼給我。
+- v0.8.0 在 Maya 2026（Windows）實際測過：安裝、設高模、貼回表面、鬆弛、平均間距、方正化、Contours 切片和復原。其他功能和其他版本遇到錯誤時，請把 Script Editor 裡的紅字貼給我。
 
 ## 自動更新
 
