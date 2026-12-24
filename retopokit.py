@@ -3128,13 +3128,15 @@ def _materials_of(obj):
 
 def _restore_materials(obj, saved):
     for sg, members in saved:
-        try:
-            cmds.sets(members, edit=True, forceElement=sg)
-        except Exception:  # 材質刪掉了，或網格改過、那些面已經不在
-            pass
-    if _members_of(_checker_group(), obj):  # 還有剩的面，整個套回第一種材質
+        for m in members:
+            try:
+                cmds.sets(m, edit=True, forceElement=sg)
+            except Exception:  # 材質刪掉了，或網格改過、那些面已經不在
+                pass
+    left = _members_of(_checker_group(), obj)
+    if left:  # 沒有紀錄可以對應的面，套回第一種材質
         sg = next((g for g, _ in saved if cmds.objExists(g)), "initialShadingGroup")
-        cmds.sets(obj, edit=True, forceElement=sg)
+        cmds.sets(left, edit=True, forceElement=sg)
 
 
 def uv_checker(on):
