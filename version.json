@@ -1,4 +1,25 @@
 {
   "version": "0.8.0",
-  "notes": "重的運算改用 Rust：面數多的時候，平均間距、鬆弛、貼回表面、方正化會快很多。更新後可以到「設定」分頁安裝加速元件，不裝也能照常使用"
+  "notes": "重的運算改用 Rust：面數多的時候，平均間距、鬆弛、貼回表面、方正化會快很多。更新後可以到「設定」分頁安裝加速元件，不裝也能照常使用",
+  "native": {
+    "core": 1,
+    "source": "226d077959bfd107214bddedd08c409c893f9dc8de489f279c84531af6a06da0",
+    "files": {
+      "linux64": {
+        "path": "native/bin/retopokit_core_v1_linux64.so",
+        "sha256": "cb3af0e59c57ce6ae7db3c3fc2d42825279f5432d2a8a10a99567d503b744d6c",
+        "size": 340496
+      },
+      "macos": {
+        "path": "native/bin/retopokit_core_v1_macos.dylib",
+        "sha256": "83394bd72edb935b98a533a11303e2b4d11324c9f49348d50804491e58ff42aa",
+        "size": 712224
+      },
+      "win64": {
+        "path": "native/bin/retopokit_core_v1_win64.dll",
+        "sha256": "9d1f32c296cba43c624633680f8995e691b8c44a002032fb0ef8af1144d11466",
+        "size": 241664
+      }
+    }
+  }
 }
