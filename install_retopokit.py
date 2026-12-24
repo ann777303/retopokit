@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 把這個檔案直接拖進 Maya 的 3D 視窗就會安裝 RetopoKit：
-  1. 把 retopokit.py 複製到你的 Maya scripts 資料夾
+  1. 把 retopokit.py（和 native/bin 裡的 Rust 加速元件，有的話）複製到你的 Maya scripts 資料夾
   2. 在 Poly Modeling 工具架（Shelf）加一個 RetopoKit 按鈕
   3. 打開 RetopoKit，停靠在右側面板（和 Modeling Toolkit 同一排分頁）
 （retopokit.py 要和這個檔案放在同一個資料夾）
 """
+import filecmp
 import os
 import shutil
 import sys
@@ -44,6 +45,23 @@ def _find_source():
     return picked[0] if picked else None
 
 
+def _copy_native(retopokit, src_dir, dst_dir):
+    """把這台電腦能用的 Rust 加速元件放到 retopokit.py 旁邊。沒有元件也能正常使用。"""
+    name = retopokit.native_filename()
+    if not name:
+        return
+    src = os.path.join(src_dir, "native", "bin", name)
+    dst = os.path.join(dst_dir, name)
+    if not os.path.isfile(src) or (os.path.isfile(dst) and filecmp.cmp(src, dst, shallow=False)):
+        return
+    try:
+        shutil.copy2(src, dst)
+    except OSError as e:  # Windows 上舊元件使用中時不能覆蓋
+        cmds.warning(u"[RetopoKit] Rust 加速元件沒有更新（%s），重開 Maya 後再安裝一次" % e)
+        return
+    retopokit.load_native()
+
+
 def install():
     src = _find_source()
     if not src:
@@ -79,6 +97,7 @@ def install():
     import importlib
     import retopokit
     importlib.reload(retopokit)
+    _copy_native(retopokit, os.path.dirname(src), dst_dir)
     retopokit.show()
     where = u"Poly Modeling 工具架" if shelf == "PolyModeling" else u"目前的工具架"
     cmds.inViewMessage(amg=u"RetopoKit 安裝完成，已停靠在右側面板；%s上多了一個 Retopo 按鈕" % where,

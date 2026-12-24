@@ -1,0 +1,3 @@
+# 把 C 執行階段包進 DLL，沒裝 Visual C++ 可轉散發套件的電腦也能載入
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

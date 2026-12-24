@@ -1,4 +1,4 @@
-# RetopoKit for Maya v0.7
+# RetopoKit for Maya v0.8
 
 仿 Blender RetopoFlow 的 Maya 重拓樸工具。需要 Maya 2022 以上（Windows／Mac／Linux 都可以）。
 
@@ -6,7 +6,7 @@
 
 **方法一：拖曳安裝（推薦）**
 
-1. 解壓縮，`retopokit.py` 和 `install_retopokit.py` 要放在同一個資料夾。
+1. 解壓縮整個資料夾，不要把裡面的檔案分開放：`retopokit.py`、`install_retopokit.py` 和 `native` 要在一起。
 2. 打開 Maya，把 `install_retopokit.py` 拖進中間顯示模型的 3D 畫面（Viewport）。
 3. RetopoKit 會停靠在右側面板，和 Modeling Toolkit、Channel Box 同一排分頁；Poly Modeling 工具架上會多一個「Retopo」按鈕，關掉後按它就能再打開。
 4. 想要獨立浮動視窗：直接把分頁標籤拖出來，或執行 `retopokit.show(floating=True)`。
@@ -86,7 +86,7 @@ retopokit.show()
 - 「一圈幾段」建議用偶數（8、12、16），之後和其他區塊接起來比較容易。同一串環的段數要一樣，改段數就會自動開始新的一串。
 - 畫 Contours 時線條兩端都要超出模型邊緣，切出來才是完整一圈。
 - 如果移動或改過高模，按「重新讀取高模」。
-- 有 numpy 的 Maya（多數新版都有）Contours 會快很多；沒有的話高模面數很大時每一圈要等一兩秒。
+- 高模面數很大時，裝上 Rust 加速元件（見下面）會快很多。
 
 ## 限制（v0.1）
 
@@ -102,6 +102,30 @@ retopokit.show()
 - 不想自動檢查：在視窗最下面「更新」區塊取消勾選。
 - 手動檢查：按「立即檢查更新」。
 - 新版下載後會先檢查語法和版本號，有問題就不會安裝，避免把壞掉的檔案裝進去。
+
+## Rust 加速元件
+
+平均間距、鬆弛、貼回表面、方正化、Contours 切片這些重的運算有 Rust 版。沒裝元件、載入失敗或執行出錯時，會自動改用原本的 Python 版，功能一樣。
+
+- 用「拖曳安裝」會一起裝好。從舊版更新上來的，下次打開工具時會問要不要裝，也可以到「設定」分頁按「安裝加速元件」。
+- 「設定」分頁會顯示目前有沒有在使用，也可以關掉。
+- 設高模時會先拿一批點和 Maya 自己的結果比對，對不上就不使用。
+- 支援 Windows（64 位元）、Mac（Intel 和 Apple 晶片）、Linux（64 位元），不分 Maya 版本。
+
+### 修改 Rust 程式
+
+原始碼在 `native/src`，算式和順序要和 `retopokit.py` 的 Python 版保持一樣。推上 GitHub 後會自動在三個平台編譯、比對兩版的結果，都通過才更新 `native/bin` 和 `version.json`。
+
+改了 `native/src` 就要把 `native/Cargo.toml` 的主版號和 `retopokit.py` 的 `NATIVE_CORE` 一起加一，使用者才會拿到新元件。
+
+在自己的電腦測試（要先裝 [Rust](https://rustup.rs)）：
+
+```
+cd native
+cargo build --release
+cd ..
+python tests/test_native.py
+```
 
 ## 授權
 

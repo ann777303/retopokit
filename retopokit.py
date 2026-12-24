@@ -41,12 +41,14 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.7.2"
+__version__ = "0.8.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
 UPDATE_OPTVAR = "retopoKit_autoCheckUpdate"
 FONT_OPTVAR = "retopoKit_fontScale"
+NATIVE_OPTVAR = "retopoKit_useNative"
+NATIVE_ASKED_OPTVAR = "retopoKit_nativeAsked"
 FONT_SCALES = ((u"小", 0.9), (u"標準", 1.0), (u"大", 1.15), (u"特大", 1.3), (u"超大", 1.5))
 
 WINDOW = "retopoKitWin"
@@ -87,6 +89,230 @@ SETTINGS = {
     "sac_amp": 2.0,         # 眼球微動幅度（度）
     "sac_rate": 0.7,        # 每秒大約跳幾次
 }
+
+
+# ---------------------------------------------------------------------------
+# Rust 加速元件（選用）
+# ---------------------------------------------------------------------------
+# 重的運算有兩份：native/ 裡的 Rust 版，和這個檔案裡的 Python 版，結果一樣。
+# 找得到元件就用 Rust；沒有元件、載入失敗或執行出錯，都自動改用 Python。
+# 原始碼在 GitHub 的 native 資料夾，用 ctypes 載入，所以各版本的 Maya 共用同一個檔案。
+NATIVE_CORE = 1  # 要和 native/Cargo.toml 的主版號一樣
+
+
+def native_platform():
+    """回傳 (平台代號, 副檔名)，沒有提供元件的平台回傳 (None, None)。"""
+    import platform
+    import sys
+    x64 = platform.machine().lower() in ("amd64", "x86_64")
+    if sys.platform == "win32" and x64:
+        return "win64", "dll"
+    if sys.platform == "darwin":
+        return "macos", "dylib"  # Intel 和 Apple 晶片合在同一個檔案
+    if sys.platform.startswith("linux") and x64:
+        return "linux64", "so"
+    return None, None
+
+
+def native_filename():
+    """檔名帶元件版號：Windows 上使用中的檔案不能覆蓋，新版要用新檔名。"""
+    plat, ext = native_platform()
+    return "retopokit_core_v%d_%s.%s" % (NATIVE_CORE, plat, ext) if plat else None
+
+
+def _module_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _doubles(rows):
+    """[(x, y, z), ...] 攤平成 C 的 double 陣列。"""
+    import array
+    import itertools
+    return array.array("d", itertools.chain.from_iterable(rows))
+
+
+def _ints(values):
+    import array
+    return array.array("i", values)
+
+
+def _ptr(arr):
+    """array.array -> C 指標（不複製）。"""
+    import ctypes
+    kind = ctypes.c_double if arr.typecode == "d" else ctypes.c_int32
+    return (kind * len(arr)).from_buffer(arr) if len(arr) else None
+
+
+def _rows(arr, dim):
+    it = iter(arr)
+    return list(zip(*[it] * dim))
+
+
+def _flat_neighbors(neighbors):
+    """每個點的鄰居列表 -> (起點陣列, 攤平的鄰居陣列)。"""
+    off = [0]
+    idx = []
+    for nb in neighbors:
+        idx.extend(nb)
+        off.append(len(idx))
+    return _ints(off), _ints(idx)
+
+
+class NativeError(Exception):
+    pass
+
+
+class NativeCore(object):
+    """retopokit_core 的 ctypes 包裝。任何錯誤都丟 NativeError，由呼叫端改用 Python。"""
+
+    def __init__(self, path):
+        import ctypes as c
+        self.path = path
+        lib = self.lib = c.CDLL(path)
+        dbl, i32, ptr, size = c.POINTER(c.c_double), c.POINTER(c.c_int32), c.c_void_p, c.c_size_t
+        lib.rk_core_version.argtypes = []
+        lib.rk_core_version.restype = c.c_uint32
+        if lib.rk_core_version() != NATIVE_CORE:
+            raise NativeError(u"元件版本不符")
+        for name, args, res in (
+                ("rk_surface_new", [dbl, size, i32, size], ptr),
+                ("rk_surface_free", [ptr], None),
+                ("rk_surface_closest", [ptr, dbl, size], c.c_int64),
+                ("rk_surface_slice", [ptr, dbl, dbl, c.c_double, i32, dbl, size], c.c_int64),
+                ("rk_average", [ptr, size, dbl, size, i32, i32, size, i32, size,
+                                size, c.c_double, size], c.c_int64),
+                ("rk_relax", [ptr, dbl, size, i32, i32, size, i32, size,
+                              size, c.c_double], c.c_int64)):
+            fn = getattr(lib, name)
+            fn.argtypes = args
+            fn.restype = res
+
+    def average(self, pos, neighbors, ids, iterations, tol=-1.0, surface=None, snap_every=0):
+        """pos 的 ids 這些點反覆移到鄰居平均位置。回傳全部點的新位置。"""
+        dim = len(pos[0])
+        p = _doubles(pos)
+        off, idx = _flat_neighbors(neighbors)
+        ids = _ints(ids)
+        res = self.lib.rk_average(surface.handle if surface else None, dim, _ptr(p), len(pos),
+                                  _ptr(off), _ptr(idx), len(idx), _ptr(ids), len(ids),
+                                  iterations, tol, snap_every)
+        if res < 0:
+            raise NativeError(u"average")
+        return _rows(p, dim)
+
+    def relax(self, pos, neighbors, ids, iterations, strength, surface=None):
+        p = _doubles(pos)
+        off, idx = _flat_neighbors(neighbors)
+        ids = _ints(ids)
+        res = self.lib.rk_relax(surface.handle if surface else None, _ptr(p), len(pos),
+                                _ptr(off), _ptr(idx), len(idx), _ptr(ids), len(ids),
+                                iterations, strength)
+        if res < 0:
+            raise NativeError(u"relax")
+        return _rows(p, 3)
+
+
+class NativeSurface(object):
+    """高模在 Rust 那邊的副本：找最近點、切片。"""
+
+    handle = None
+
+    def __init__(self, core, points, tris):
+        self.core = core
+        self.cap = 4096
+        p, t = _doubles(points), _ints(tris)
+        self.handle = core.lib.rk_surface_new(_ptr(p), len(points), _ptr(t), len(tris) // 3)
+        if not self.handle:
+            raise NativeError(u"surface")
+
+    def __del__(self):
+        if self.handle:
+            self.core.lib.rk_surface_free(self.handle)
+            self.handle = None
+
+    def closest(self, points):
+        """回傳每個點在表面上的最近點。"""
+        p = _doubles(points)
+        if self.core.lib.rk_surface_closest(self.handle, _ptr(p), len(points)) < 0:
+            raise NativeError(u"closest")
+        return _rows(p, 3)
+
+    def slice(self, center, normal, radius):
+        """回傳 [(邊, 交點, 邊, 交點), ...]，邊是 (小索引, 大索引)。"""
+        c, n = _doubles([center]), _doubles([normal])
+        while True:
+            keys = _ints([0]) * (self.cap * 4)
+            pts = _doubles([(0.0,)]) * (self.cap * 6)
+            count = self.core.lib.rk_surface_slice(self.handle, _ptr(c), _ptr(n), radius,
+                                                   _ptr(keys), _ptr(pts), self.cap)
+            if count < 0:
+                raise NativeError(u"slice")
+            if count <= self.cap:
+                break
+            self.cap = count
+        k, p = _rows(keys[:count * 4], 2), _rows(pts[:count * 6], 3)
+        return [(k[i], p[i], k[i + 1], p[i + 1]) for i in range(0, count * 2, 2)]
+
+
+_NATIVE = {"core": None, "error": u"", "enabled": True}
+
+
+def load_native():
+    """找元件並載入。回傳有沒有成功，失敗原因放在 _NATIVE["error"]。"""
+    _NATIVE["core"] = None
+    name = native_filename()
+    if not name:
+        _NATIVE["error"] = u"這個作業系統沒有提供元件"
+        return False
+    if "__file__" not in globals():  # 整份貼進 Script Editor 執行時，不知道檔案在哪
+        _NATIVE["error"] = u"要用 import retopokit 的方式開啟才能載入"
+        return False
+    # 安裝後放在 retopokit.py 旁邊；直接用 GitHub 下載的資料夾時在 native/bin
+    for folder in (_module_dir(), os.path.join(_module_dir(), "native", "bin")):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            _NATIVE["core"] = NativeCore(path)
+            _NATIVE["error"] = u""
+            return True
+        except Exception as e:
+            _NATIVE["error"] = u"載入失敗：%s" % e
+            return False
+    _NATIVE["error"] = u"還沒安裝"
+    return False
+
+
+def native_core():
+    """目前要用的 Rust 元件；沒有或被關掉時是 None。"""
+    return _NATIVE["core"] if _NATIVE["enabled"] else None
+
+
+def use_native(value):
+    _NATIVE["enabled"] = bool(value)
+    if IN_MAYA:
+        cmds.optionVar(intValue=(NATIVE_OPTVAR, 1 if value else 0))
+
+
+def _native_failed(e):
+    """執行中出錯：這次開啟期間都改用 Python，不要每個動作都再錯一次。"""
+    _NATIVE["core"] = None
+    _NATIVE["error"] = u"執行時出錯（%s），已改用 Python" % e
+    if IN_MAYA:
+        cmds.warning(u"[RetopoKit] Rust 加速元件%s" % _NATIVE["error"])
+
+
+def _native_surface(snap):
+    """snap 是 Surface.snap、而且那個高模有 Rust 副本時，回傳副本。"""
+    return getattr(getattr(snap, "__self__", None), "native", None)
+
+
+try:
+    if IN_MAYA and cmds.optionVar(exists=NATIVE_OPTVAR):
+        _NATIVE["enabled"] = bool(cmds.optionVar(q=NATIVE_OPTVAR))
+except Exception:
+    pass
+load_native()
 
 
 # ---------------------------------------------------------------------------
@@ -224,12 +450,33 @@ def chain_segments(segs):
     return chains
 
 
+def _link_segments(segs, edge_pt, keep_fn):
+    """過濾交點後把線段串起來。segs：[(邊, 邊), ...]；edge_pt：{邊: 交點}。"""
+    if keep_fn is not None:
+        keep = dict((k, bool(keep_fn(p))) for k, p in edge_pt.items())
+        segs = [(a, b) for a, b in segs if keep[a] and keep[b]]
+    return [([edge_pt[k] for k in keys], closed) for keys, closed in chain_segments(segs)]
+
+
 def slice_mesh(points, tris, center, normal, radius,
-               np_pts=None, np_tris=None, keep_fn=None):
+               np_pts=None, np_tris=None, keep_fn=None, native=None):
     """用平面（過 center、法向 normal）切三角網格，只看 center 半徑 radius 內的三角形。
     points：[(x,y,z), ...]；tris：扁平的頂點索引 [a,b,c, a,b,c, ...]
     keep_fn(point) -> bool：可選，過濾交點（例如只留在畫線範圍內的）。
+    native：可選，同一個網格的 NativeSurface。
     回傳 [(點列表, closed), ...]"""
+    if native is not None and native_core():
+        try:
+            edge_pt = {}
+            segs = []
+            for ka, pa, kb, pb in native.slice(center, normal, radius):
+                edge_pt.setdefault(ka, pa)
+                edge_pt.setdefault(kb, pb)
+                segs.append((ka, kb))
+            return _link_segments(segs, edge_pt, keep_fn)
+        except Exception as e:
+            _native_failed(e)
+
     cx, cy, cz = center
     nx, ny, nz = normal
     r2 = radius * radius
@@ -267,7 +514,6 @@ def slice_mesh(points, tris, center, normal, radius,
             cand.append((a, b, c))
 
     edge_pt = {}
-    keep_cache = {}
     segs = []
     for a, b, c in cand:
         keys = []
@@ -280,23 +526,9 @@ def slice_mesh(points, tris, center, normal, radius,
                     t = di / (di - dj)
                     edge_pt[key] = v_lerp(points[i], points[j], t)
                 keys.append(key)
-        if len(keys) != 2:
-            continue
-        if keep_fn is not None:
-            ok = True
-            for key in keys:
-                if key not in keep_cache:
-                    keep_cache[key] = bool(keep_fn(edge_pt[key]))
-                if not keep_cache[key]:
-                    ok = False
-            if not ok:
-                continue
-        segs.append((keys[0], keys[1]))
-
-    out = []
-    for keys, closed in chain_segments(segs):
-        out.append(([edge_pt[k] for k in keys], closed))
-    return out
+        if len(keys) == 2:
+            segs.append((keys[0], keys[1]))
+    return _link_segments(segs, edge_pt, keep_fn)
 
 
 def pick_chain(chains, center, radius):
@@ -387,6 +619,14 @@ def relax_positions(positions, neighbors, ids, fixed, iterations, strength, snap
     """Laplacian 鬆弛。positions：list；neighbors：list of lists。回傳 {index: 新位置}。"""
     cur = {}
     movable = [i for i in ids if i not in fixed and neighbors[i]]
+    core = native_core()
+    surface = _native_surface(snap)
+    if core and movable and (snap is None or surface):
+        try:
+            res = core.relax(positions, neighbors, movable, max(1, iterations), strength, surface)
+            return dict((i, res[i]) for i in movable)
+        except Exception as e:
+            _native_failed(e)
     for _ in range(max(1, iterations)):
         new = {}
         for i in movable:
@@ -467,6 +707,25 @@ def find_corners(loop, pos, faces, strict=False):
     return sorted(picked) if len(picked) == 4 else None
 
 
+def _native_average(cur, nbrs, interior, iterations, tol=-1.0, snap=None, snap_every=0):
+    """用 Rust 把內部的點移到鄰居平均位置。cur：{索引: 座標}；nbrs：{索引: 鄰居集合}。
+    回傳 {索引: 新座標}；這次不能用 Rust 就回傳 None。"""
+    core = native_core()
+    surface = _native_surface(snap)
+    if not core or not interior or (snap is not None and not surface):
+        return None
+    try:
+        keys = list(cur)
+        order = dict((k, i) for i, k in enumerate(keys))
+        res = core.average([cur[k] for k in keys],
+                           [[order[j] for j in nbrs.get(k, ())] for k in keys],
+                           [order[k] for k in interior], iterations, tol, surface, snap_every)
+        return dict(zip(keys, res))
+    except Exception as e:
+        _native_failed(e)
+        return None
+
+
 def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
     """把一個 UV 島整成矩形：邊界貼到矩形四邊，內部用 Laplacian 平均。
     pos：{uv索引: (u, v)}；faces：這個島每個面的 UV 索引列表。
@@ -535,6 +794,9 @@ def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
     cur = dict(pos)
     cur.update(new)
     tol = max(w, h) * 1e-7
+    res = _native_average(cur, nbrs, interior, iterations, tol)
+    if res is not None:
+        return res, None
     for _ in range(iterations):
         moved = 0.0
         for i in interior:
@@ -551,6 +813,17 @@ def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
         if moved < tol:
             break
     return dict((i, cur[i]) for i in pos), None
+
+
+def snap_points(snap, points):
+    """一次把很多點貼回表面；有 Rust 副本就整批交給它。"""
+    surface = _native_surface(snap)
+    if surface and native_core():
+        try:
+            return surface.closest(points)
+        except Exception as e:
+            _native_failed(e)
+    return [snap(p) for p in points]
 
 
 def _even_boundary(loops, pos, face_count):
@@ -589,7 +862,7 @@ def even_patch(pos, faces, snap=None, iterations=200, snap_every=10):
     for _pass in range(4 if snap is not None else 1):  # 重新取樣→貼表面，重複幾次收斂
         new = _even_boundary(loops, src, face_count)
         if snap is not None:
-            new = dict((v, snap(p)) for v, p in new.items())
+            new = dict(zip(new, snap_points(snap, list(new.values()))))
         src.update(new)
     new = dict((v, src[v]) for v in new)
 
@@ -600,6 +873,9 @@ def even_patch(pos, faces, snap=None, iterations=200, snap_every=10):
     cur = dict(pos)
     cur.update(new)
     interior = [v for v in pos if v not in new]
+    res = _native_average(cur, nbrs, interior, iterations, snap=snap, snap_every=snap_every)
+    if res is not None:
+        return dict((v, res[v]) for v in pos)
     for it in range(iterations):
         for v in interior:
             nb = nbrs.get(v)
@@ -846,6 +1122,7 @@ class Surface(object):
         self.tris = list(tri_verts)
         self.np_pts = None
         self.np_tris = None
+        self.native = None
         if np is not None:
             self.np_pts = np.array(self.points, dtype=float)
             self.np_tris = np.array(self.tris, dtype=np.int64).reshape(-1, 3)
@@ -856,6 +1133,30 @@ class Surface(object):
         self._mi = None
         self._mode = None
         self._init_intersector()
+        self.init_native()
+
+    def init_native(self):
+        """建立 Rust 副本。先拿一批點和 Maya 自己的結果比對，距離對得上才使用。"""
+        core = native_core()
+        if not core:
+            return
+        try:
+            native = NativeSurface(core, self.points, self.tris)
+        except Exception as e:
+            _native_failed(e)
+            return
+        n = len(self.points)
+        d = self.diag * 0.02
+        tests = [v_add(self.points[(k * 7919) % n],
+                       (d * math.sin(k * 1.7), d * math.sin(k * 2.9 + 1), d * math.sin(k * 4.3 + 2)))
+                 for k in range(24)]
+        try:
+            ok = all(abs(v_dist(t, q) - v_dist(t, self._closest_fn(t)[0])) < self.diag * 1e-4
+                     for t, q in zip(tests, native.closest(tests)))
+        except Exception:
+            ok = False
+        if ok:
+            self.native = native
 
     # -- 最近點 ---------------------------------------------------------------
     def _closest_fn(self, p):
@@ -913,6 +1214,11 @@ class Surface(object):
         return self._closest_fn(p)
 
     def snap(self, p):
+        if self.native and native_core():
+            try:
+                return self.native.closest([p])[0]
+            except Exception as e:
+                _native_failed(e)
         return self.closest(p)[0]
 
     def normal_at(self, p):
@@ -1151,7 +1457,7 @@ def compute_contour(surf, view, x0, y0, x1, y1, n_seg):
         return -0.02 <= u <= 1.02
 
     chains = slice_mesh(surf.points, surf.tris, center, normal, radius,
-                        surf.np_pts, surf.np_tris, keep_fn=keep)
+                        surf.np_pts, surf.np_tris, keep_fn=keep, native=surf.native)
     best = pick_chain(chains, center, radius)
     if not best:
         return None, False, u"這條線沒切到東西，試著畫長一點、整條橫跨過去"
@@ -1159,7 +1465,7 @@ def compute_contour(surf, view, x0, y0, x1, y1, n_seg):
     ring = resample_polyline(pts, n_seg, closed)
     if not ring:
         return None, False, u"切出來的形狀太小"
-    ring = [surf.snap(p) for p in ring]
+    ring = snap_points(surf.snap, ring)
     return ring, closed, None
 
 
@@ -1367,7 +1673,7 @@ def snap_all(*_):
         return
     pos, _, _ = _read_retopo(mesh)
     ids = _selected_vertex_ids(mesh) or list(range(len(pos)))
-    new = dict((i, surf.snap(pos[i])) for i in ids)
+    new = dict(zip(ids, snap_points(surf.snap, [pos[i] for i in ids])))
     _write_vertices(mesh, new, "retopoKit_snap")
     _info(u"已把 %d 個點貼回表面" % len(new))
 
@@ -1582,7 +1888,12 @@ def set_target(*_):
     SETTINGS["center_tol"] = round(d * 0.005, 6)
     _notify("settings")
     _notify("status")
-    speed = u"（numpy 加速）" if np is not None else u"（沒有 numpy，Contours 會慢一點）"
+    if STATE.surface.native:
+        speed = u"（Rust 加速）"
+    elif np is not None:
+        speed = u"（numpy 加速）"
+    else:
+        speed = u"（沒有 numpy，Contours 會慢一點）"
     _info(u"高模：%s，%d 個三角形 %s" % (node, len(STATE.surface.tris) // 3, speed))
 
 
@@ -1661,7 +1972,91 @@ def _set_auto_check(value):
     cmds.optionVar(intValue=(UPDATE_OPTVAR, 1 if value else 0))
 
 
-def _install_update(remote_version, notes):
+def native_status():
+    """給介面看的一句話。"""
+    if not _NATIVE["core"]:
+        return u"未使用：%s。目前用 Python 計算，功能一樣，只是比較慢。" % _NATIVE["error"]
+    if not _NATIVE["enabled"]:
+        return u"已安裝，但關閉中。目前用 Python 計算。"
+    return u"使用中。"
+
+
+def _native_entry(info):
+    """version.json 裡這台電腦能用的元件；沒有或版本對不上就回傳 None。"""
+    native = (info or {}).get("native") or {}
+    if native.get("core") != NATIVE_CORE:
+        return None
+    return (native.get("files") or {}).get(native_platform()[0])
+
+
+def _remove_old_natives():
+    """刪掉其他版號的舊元件；還在使用中的刪不掉，留到下次。"""
+    for name in os.listdir(_module_dir()):
+        if re.match(r"retopokit_core_v\d+_\w+\.(dll|dylib|so)$", name) and name != native_filename():
+            try:
+                os.remove(os.path.join(_module_dir(), name))
+            except OSError:
+                pass
+
+
+def _install_native(entry):
+    """下載元件，核對 SHA-256 後放到 retopokit.py 旁邊並載入。失敗時丟例外。"""
+    import hashlib
+    data = _fetch(UPDATE_BASE + entry["path"], timeout=30)
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise RuntimeError(u"下載的檔案不完整，請稍後再試")
+    path = os.path.join(_module_dir(), native_filename())
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    if not load_native():
+        raise RuntimeError(_NATIVE["error"])
+    _remove_old_natives()
+
+
+def _native_install_clicked(info):
+    """設定分頁的按鈕：安裝並回報結果。"""
+    entry = _native_entry(info)
+    if not entry:
+        cmds.confirmDialog(title=u"RetopoKit", button=["OK"], message=(
+            u"連不到更新伺服器，請檢查網路" if info is None else u"目前沒有適合這台電腦的元件"))
+        return
+    try:
+        _install_native(entry)
+    except Exception as e:
+        cmds.confirmDialog(title=u"RetopoKit", message=u"Rust 加速元件安裝失敗：%s" % e, button=["OK"])
+        return
+    if STATE.surface:
+        STATE.surface.init_native()
+    _notify("native")
+    _info(u"Rust 加速元件已安裝")
+
+
+def offer_native():
+    """剛更新完時呼叫：新版需要新元件的話，問要不要一起裝。"""
+    if not _NATIVE["core"]:
+        _fetch_info(_offer_native)
+
+
+def _offer_native(info):
+    """還沒裝元件時問一次；選「之後再說」就不再問，設定分頁隨時可以裝。"""
+    entry = _native_entry(info)
+    if not entry or _NATIVE["core"] or os.path.exists(os.path.join(_module_dir(), native_filename())):
+        return
+    if cmds.optionVar(exists=NATIVE_ASKED_OPTVAR) and cmds.optionVar(q=NATIVE_ASKED_OPTVAR) == NATIVE_CORE:
+        return
+    cmds.optionVar(intValue=(NATIVE_ASKED_OPTVAR, NATIVE_CORE))
+    ans = cmds.confirmDialog(
+        title=u"RetopoKit", button=[u"安裝", u"之後再說"], defaultButton=u"安裝",
+        cancelButton=u"之後再說", dismissString=u"之後再說",
+        message=u"要安裝 Rust 加速元件嗎？（約 %d KB）\n\n面數多的時候，平均間距、鬆弛、貼回表面、方正化會快很多。"
+                u"不裝也能用全部功能。" % (entry.get("size", 0) // 1024))
+    if ans == u"安裝":
+        _native_install_clicked(info)
+
+
+def _install_update(remote_version, info):
     """下載新版 retopokit.py，驗證後取代目前的檔案，再重新開啟視窗。"""
     import os
     import shutil
@@ -1685,7 +2080,8 @@ def _install_update(remote_version, notes):
         cmds.confirmDialog(title=u"RetopoKit 更新失敗", message=u"寫入檔案失敗：%s" % e, button=["OK"])
         return
     _info(u"已更新到 v%s（舊版備份在 %s.bak）" % (remote_version, path))
-    cmds.evalDeferred("import importlib, retopokit\nimportlib.reload(retopokit)\nretopokit.show(check_update=False)")
+    cmds.evalDeferred("import importlib, retopokit\nimportlib.reload(retopokit)\nretopokit.show(check_update=False)\n"
+                      "retopokit.offer_native()")
 
 
 def _on_update_info(info, silent):
@@ -1698,17 +2094,23 @@ def _on_update_info(info, silent):
     if parse_version(remote) <= parse_version(__version__):
         if not silent:
             cmds.confirmDialog(title=u"RetopoKit", message=u"已經是最新版 v%s" % __version__, button=["OK"])
+        _offer_native(info)
         return
     msg = u"有新版本 v%s（目前 v%s）\n\n%s\n\n要現在更新嗎？" % (remote, __version__, notes)
     ans = cmds.confirmDialog(title=u"RetopoKit 有新版本", message=msg,
                              button=[u"更新", u"之後再說"], defaultButton=u"更新",
                              cancelButton=u"之後再說", dismissString=u"之後再說")
     if ans == u"更新":
-        _install_update(remote, notes)
+        _install_update(remote, info)
 
 
 def check_for_updates(silent=False, *_):
     """在背景查 version.json，不會卡住 Maya；有新版才跳視窗。"""
+    _fetch_info(lambda info: _on_update_info(info, silent))
+
+
+def _fetch_info(callback):
+    """在背景讀 version.json，讀完回到主執行緒呼叫 callback(info)；讀不到時 info 是 None。"""
     import json
     import threading
     import maya.utils
@@ -1718,7 +2120,7 @@ def check_for_updates(silent=False, *_):
             info = json.loads(_fetch(UPDATE_BASE + "version.json").decode("utf-8"))
         except Exception:
             info = None
-        maya.utils.executeDeferred(_on_update_info, info, silent)
+        maya.utils.executeDeferred(callback, info)
 
     t = threading.Thread(target=worker)
     t.daemon = True
@@ -4143,6 +4545,18 @@ if QtWidgets is not None:
             b.clicked.connect(lambda *_: check_for_updates(silent=False))
             lay.addWidget(_hrow(b, "stretch"))
 
+            lay.addWidget(_label(u"Rust 加速", "rkSection"))
+            self.lbl_native = _label(u"", "rkHint", wrap=True)
+            lay.addWidget(self.lbl_native)
+            self.chk_native = QtWidgets.QCheckBox(u"使用 Rust 加速（關掉就用 Python 計算）")
+            self.chk_native.setChecked(_NATIVE["enabled"])
+            self.chk_native.toggled.connect(self._toggle_native)
+            lay.addWidget(self.chk_native)
+            self.btn_native = QtWidgets.QPushButton(u"安裝加速元件")
+            self.btn_native.clicked.connect(lambda *_: _fetch_info(_native_install_clicked))
+            lay.addWidget(_hrow(self.btn_native, "stretch"))
+            self.refresh_native()
+
             lay.addWidget(_label(u"介面", "rkSection"))
             self.cmb_font = QtWidgets.QComboBox()
             cur = _font_scale()
@@ -4155,6 +4569,17 @@ if QtWidgets is not None:
             lay.addWidget(_label(u"選了之後介面會自動重新整理。", "rkHint", wrap=True))
             lay.addStretch(1)
             return w
+
+        def _toggle_native(self, value):
+            use_native(value)
+            if value and STATE.surface and not STATE.surface.native:
+                STATE.surface.init_native()
+            self.refresh_native()
+
+        def refresh_native(self):
+            self.lbl_native.setText(native_status())
+            self.chk_native.setVisible(bool(_NATIVE["core"]))
+            self.btn_native.setVisible(not _NATIVE["core"] and bool(native_platform()[0]))
 
         def _set_font_scale(self, idx):
             val = self.cmb_font.itemData(idx)
@@ -4201,6 +4626,8 @@ if QtWidgets is not None:
                 self._uv_timer.start(120)
             elif kind == "project":
                 self.refresh_ref()
+            elif kind == "native":
+                self.refresh_native()
 
         def refresh_status(self):
             s = STATE.surface

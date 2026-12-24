@@ -1,0 +1,102 @@
+name: 測試並編譯 Rust 加速元件
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'native/**'
+      - '!native/bin/**'
+      - 'retopokit.py'
+      - 'tests/**'
+      - '.github/workflows/native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+
+env:
+  PYTHONUTF8: 1
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, file: win64.dll }
+          - { os: macos-latest, file: macos.dylib }
+          - { os: ubuntu-latest, file: linux64.so }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: 決定檔名
+        run: |
+          core=$(sed -n 's/^version = "\([0-9]*\)\..*/\1/p' native/Cargo.toml)
+          echo "OUT=dist/retopokit_core_v${core}_${{ matrix.file }}" >> "$GITHUB_ENV"
+          mkdir -p dist
+
+      - name: 編譯（Windows）
+        if: runner.os == 'Windows'
+        run: |
+          (cd native && cargo build --release --locked)
+          cp native/target/release/retopokit_core.dll "$OUT"
+
+      # Intel 和 Apple 晶片各編一份，合成一個檔案
+      - name: 編譯（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cd native
+          MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release --locked --target x86_64-apple-darwin
+          MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked --target aarch64-apple-darwin
+          lipo -create -output "../$OUT" target/{x86_64,aarch64}-apple-darwin/release/libretopokit_core.dylib
+          codesign --force --sign - "../$OUT"
+
+      # 在舊版系統的容器裡編，Maya 2022 支援的舊 Linux 也能載入
+      - name: 編譯（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w/native quay.io/pypa/manylinux2014_x86_64 bash -ec '
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --release --locked'
+          cp native/target/release/libretopokit_core.so "$OUT"
+
+      - name: 比對 Rust 和 Python 的結果
+        run: |
+          py=$(command -v python3 || command -v python)
+          RETOPOKIT_CORE="$OUT" "$py" tests/test_native.py
+          RETOPOKIT_CORE="$OUT" "$py" tests/test_native.py --benchmark
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: dist/*
+          if-no-files-found: error
+
+  # 三個平台都通過才把元件放進 native/bin
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+          merge-multiple: true
+      - run: python3 native/publish.py built
+      - name: 存回 GitHub
+        run: |
+          git add native/bin version.json
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m '更新編譯好的 Rust 加速元件'
+          git pull --rebase
+          git push

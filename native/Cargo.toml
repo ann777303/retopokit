@@ -1,0 +1,19 @@
+[package]
+name = "retopokit_core"
+# 主版號就是元件版號（檔名 retopokit_core_v1_… 的 1）。
+# 改了運算或介面就把主版號加一，並同步改 retopokit.py 的 NATIVE_CORE。
+version = "1.0.0"
+edition = "2021"
+description = "RetopoKit for Maya 的運算核心"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# 不能用 panic = "abort"：出錯時要退回 Python，不能把 Maya 整個關掉
+panic = "unwind"
