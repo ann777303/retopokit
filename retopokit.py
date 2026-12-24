@@ -41,12 +41,14 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
 UPDATE_OPTVAR = "retopoKit_autoCheckUpdate"
 FONT_OPTVAR = "retopoKit_fontScale"
+CHECKER_STYLE_OPTVAR = "retopoKit_checkerStyle"
+CHECKER_IMAGE_OPTVAR = "retopoKit_checkerImage"
 NATIVE_OPTVAR = "retopoKit_useNative"
 NATIVE_ASKED_OPTVAR = "retopoKit_nativeAsked"
 FONT_SCALES = ((u"小", 0.9), (u"標準", 1.0), (u"大", 1.15), (u"特大", 1.3), (u"超大", 1.5))
@@ -60,6 +62,8 @@ PREVIEW_STRIP = "retopoKit_stripPreview"
 DEFAULT_RETOPO_NAME = "retopo_GEO"
 
 CHECKER_MAT = "retopoKit_checker_MAT"
+CHECKER_STYLES = (("checker", u"黑白棋盤格"), ("grid", u"彩色數字格"), ("image", u"自己的圖片…"))
+GRID_FILE = "retopokit_uv_grid_v1.png"  # 改了畫法就換檔名，才會重畫
 
 # 所有參數都放這裡，介面改動時寫進來，工具執行時從這裡讀
 SETTINGS = {
@@ -74,6 +78,9 @@ SETTINGS = {
     "uv_pad_px": 8,         # UV 島間距（像素）
     "uv_seam_split": 0.5,   # 自動切縫碎度 0~1
     "checker_repeat": 16,   # 棋盤格格數
+    "checker_image_repeat": 1,  # 彩色數字格／自己的圖片重複幾次（1 = 剛好鋪滿 0～1）
+    "checker_style": "checker",  # CHECKER_STYLES 其中一個
+    "checker_image": "",    # 自己的圖片路徑
     "uv_equal": True,       # 方正化時邊界點等距
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
     "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
@@ -89,6 +96,15 @@ SETTINGS = {
     "sac_amp": 2.0,         # 眼球微動幅度（度）
     "sac_rate": 0.7,        # 每秒大約跳幾次
 }
+
+
+try:
+    if IN_MAYA and cmds.optionVar(exists=CHECKER_STYLE_OPTVAR):
+        if cmds.optionVar(q=CHECKER_STYLE_OPTVAR) in dict(CHECKER_STYLES):
+            SETTINGS["checker_style"] = cmds.optionVar(q=CHECKER_STYLE_OPTVAR)
+        SETTINGS["checker_image"] = cmds.optionVar(q=CHECKER_IMAGE_OPTVAR) or ""
+except Exception:
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -2987,65 +3003,213 @@ def uv_auto(*_):
     _uv_chunk("retopoKit_autoUV", go)
 
 
+def draw_uv_grid(path, size=2048):
+    """畫彩色數字格：每格一個不重複的代號（左上 A0、右下 K9），顏色沿對角線變化、一深一淺。
+    代號看位置和方向，粗框看拉伸，細格看局部變形。"""
+    cells = 10
+    img = QtGui.QImage(size, size, QtGui.QImage.Format_RGB32)
+    edge = [size * i // cells for i in range(cells + 1)]
+    p = QtGui.QPainter(img)
+    try:
+        p.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        font = QtGui.QFont("Arial")
+        font.setBold(True)
+        font.setPixelSize(int(size / cells * 0.46))
+        p.setFont(font)
+        for r in range(cells):
+            for c in range(cells):
+                box = QtCore.QRect(edge[c], edge[r], edge[c + 1] - edge[c], edge[r + 1] - edge[r])
+                step = (c - r) % cells
+                dark = step % 2 == 1
+                p.fillRect(box, QtGui.QColor.fromHslF(step / float(cells), 0.5, 0.32 if dark else 0.72))
+                ink = QtGui.QColor(255, 255, 255) if dark else QtGui.QColor(20, 20, 20)
+                thin = QtGui.QColor(ink)
+                thin.setAlpha(70)
+                p.setPen(QtGui.QPen(thin, 2))
+                for k in range(1, 8):
+                    x = box.left() + box.width() * k // 8
+                    y = box.top() + box.height() * k // 8
+                    p.drawLine(x, box.top(), x, box.bottom())
+                    p.drawLine(box.left(), y, box.right(), y)
+                p.setPen(ink)
+                p.drawText(box, QtCore.Qt.AlignCenter, u"%s%d" % ("ABCDEFGHJK"[r], c))  # 不用 I，會看成 1
+        p.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20), max(2, size // 340)))
+        for e in edge:
+            p.drawLine(e, 0, e, size)
+            p.drawLine(0, e, size, e)
+    finally:
+        p.end()
+    if not img.save(path, "PNG"):
+        raise RuntimeError(u"存不了圖片：%s" % path)
+
+
+def _checker_image_path():
+    """目前圖樣要用的圖片；彩色數字格第一次用時才畫，存在 Maya 的 prefs/icons。"""
+    if SETTINGS["checker_style"] == "image":
+        if os.path.isfile(SETTINGS["checker_image"]):
+            return SETTINGS["checker_image"]
+        _warn(u"找不到圖片 %s，先改用彩色數字格" % SETTINGS["checker_image"])
+    path = os.path.join(cmds.internalVar(userBitmapsDir=True), GRID_FILE)
+    if not os.path.isfile(path):
+        if not os.path.isdir(os.path.dirname(path)):
+            os.makedirs(os.path.dirname(path))
+        draw_uv_grid(path)
+    return path
+
+
+def _checker_repeat_key():
+    return "checker_repeat" if SETTINGS["checker_style"] == "checker" else "checker_image_repeat"
+
+
+def _checker_node(kind, suffix, **flags):
+    name = CHECKER_MAT + suffix
+    if not cmds.objExists(name):
+        cmds.shadingNode(kind, name=name, **flags)
+    return name
+
+
+def _checker_update():
+    """依目前的圖樣和重複次數，更新檢查用的材質。"""
+    p2d = _checker_node("place2dTexture", "_p2d", asUtility=True)
+    links = [("outUV", "uvCoord"), ("outUvFilterSize", "uvFilterSize")]
+    if SETTINGS["checker_style"] == "checker":
+        new = not cmds.objExists(CHECKER_MAT + "_tex")
+        tex = _checker_node("checker", "_tex", asTexture=True)
+        if new:
+            cmds.setAttr(tex + ".color1", 0.85, 0.85, 0.85, type="double3")
+            cmds.setAttr(tex + ".color2", 0.25, 0.25, 0.25, type="double3")
+    else:
+        path = _checker_image_path().replace("\\", "/")
+        tex = _checker_node("file", "_file", asTexture=True, isColorManaged=True)
+        if cmds.getAttr(tex + ".fileTextureName") != path:
+            cmds.setAttr(tex + ".fileTextureName", path, type="string")
+        links += [(n, n) for n in (
+            "coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
+            "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
+            "vertexCameraOne")]
+    for src, dst in links:
+        if not cmds.isConnected(p2d + "." + src, tex + "." + dst):
+            cmds.connectAttr(p2d + "." + src, tex + "." + dst, force=True)
+    if not cmds.isConnected(tex + ".outColor", CHECKER_MAT + ".color"):
+        cmds.connectAttr(tex + ".outColor", CHECKER_MAT + ".color", force=True)
+    rep = SETTINGS[_checker_repeat_key()]
+    cmds.setAttr(p2d + ".repeatU", rep)
+    cmds.setAttr(p2d + ".repeatV", rep)
+
+
+def _checker_group():
+    """檢查材質的 shadingEngine；還沒建立過就是 None。"""
+    if not cmds.objExists(CHECKER_MAT):
+        return None
+    return (cmds.listConnections(CHECKER_MAT + ".outColor", type="shadingEngine") or [None])[0]
+
+
 def _checker_sg():
     if not cmds.objExists(CHECKER_MAT):
-        m = cmds.shadingNode("lambert", asShader=True, name=CHECKER_MAT)
-        chk = cmds.shadingNode("checker", asTexture=True, name=CHECKER_MAT + "_tex")
-        p2d = cmds.shadingNode("place2dTexture", asUtility=True, name=CHECKER_MAT + "_p2d")
-        cmds.connectAttr(p2d + ".outUV", chk + ".uvCoord", force=True)
-        cmds.connectAttr(p2d + ".outUvFilterSize", chk + ".uvFilterSize", force=True)
-        cmds.setAttr(chk + ".color1", 0.85, 0.85, 0.85, type="double3")
-        cmds.setAttr(chk + ".color2", 0.25, 0.25, 0.25, type="double3")
-        cmds.connectAttr(chk + ".outColor", m + ".color", force=True)
+        cmds.shadingNode("lambert", asShader=True, name=CHECKER_MAT)
         sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=CHECKER_MAT + "SG")
-        cmds.connectAttr(m + ".outColor", sg + ".surfaceShader", force=True)
-    rep = SETTINGS["checker_repeat"]
-    p2d = CHECKER_MAT + "_p2d"
-    if cmds.objExists(p2d):
-        cmds.setAttr(p2d + ".repeatU", rep)
-        cmds.setAttr(p2d + ".repeatV", rep)
-    sgs = cmds.listConnections(CHECKER_MAT + ".outColor", type="shadingEngine") or []
-    return sgs[0] if sgs else None
+        cmds.connectAttr(CHECKER_MAT + ".outColor", sg + ".surfaceShader", force=True)
+    _checker_update()
+    return _checker_group()
+
+
+def _members_of(sg, obj):
+    """obj 有哪些部分套了 sg：整個物件，或 pCube1.f[0:2] 這樣的面。"""
+    names = set(cmds.ls(obj, _mesh_shape(obj), long=True))
+    return [m for m in (cmds.sets(sg, q=True) or [])
+            if (cmds.ls(m.split(".")[0], long=True) or [None])[0] in names]
+
+
+def _materials_of(obj):
+    """[(shadingEngine, 套用的部分)]。一個模型可以分面套不同材質，要連面一起記才還原得回來。"""
+    sgs = sorted(set(cmds.listConnections(_mesh_shape(obj), type="shadingEngine") or []))
+    return [(sg, m) for sg, m in ((sg, _members_of(sg, obj)) for sg in sgs) if m]
+
+
+def _restore_materials(obj, saved):
+    for sg, members in saved:
+        try:
+            cmds.sets(members, edit=True, forceElement=sg)
+        except Exception:  # 材質刪掉了，或網格改過、那些面已經不在
+            pass
+    if _members_of(_checker_group(), obj):  # 還有剩的面，整個套回第一種材質
+        sg = next((g for g, _ in saved if cmds.objExists(g)), "initialShadingGroup")
+        cmds.sets(obj, edit=True, forceElement=sg)
 
 
 def uv_checker(on):
+    if not on:
+        _checker_off()
+        return
     objs = uv_targets()
     if not objs:
         return
     _undo_off()
     try:
-        if on:
-            sg = _checker_sg()
-            for o in objs:
-                shape = _mesh_shape(o)
-                if o not in STATE.checker_restore:
-                    STATE.checker_restore[o] = [s for s in (cmds.listConnections(shape, type="shadingEngine") or [])
-                                                if s != sg]
-                cmds.sets(o, edit=True, forceElement=sg)
-            for p in cmds.getPanel(type="modelPanel") or []:
-                try:
-                    cmds.modelEditor(p, edit=True, displayTextures=True)
-                except Exception:
-                    pass
-        else:
-            for o in objs:
-                old = STATE.checker_restore.pop(o, None) or ["initialShadingGroup"]
-                if cmds.objExists(o):
-                    cmds.sets(o, edit=True, forceElement=old[0])
+        sg = _checker_sg()
+        for o in objs:
+            if not _members_of(sg, o):
+                STATE.checker_restore[o] = _materials_of(o)
+            cmds.sets(o, edit=True, forceElement=sg)
+        for p in cmds.getPanel(type="modelPanel") or []:
+            try:
+                cmds.modelEditor(p, edit=True, displayTextures=True)
+            except Exception:
+                pass
+    except Exception as e:
+        _warn(u"貼不上檢查圖樣：%s" % e)
+    finally:
+        _undo_on()
+
+
+def _checker_off():
+    """還原所有貼過檢查圖樣的模型，不管現在選了什麼。沒貼過的模型不會動到。"""
+    sg = _checker_group()
+    if not sg:
+        return
+    using = []
+    for m in cmds.sets(sg, q=True) or []:
+        node = m.split(".")[0]
+        if cmds.nodeType(node) == "mesh":
+            node = (cmds.listRelatives(node, parent=True, path=True) or [node])[0]
+        if node not in using:
+            using.append(node)
+    saved = dict(((cmds.ls(o, long=True) or [o])[0], v) for o, v in STATE.checker_restore.items())
+    _undo_off()
+    try:
+        for o in using:
+            _restore_materials(o, saved.get(cmds.ls(o, long=True)[0], []))
+        STATE.checker_restore.clear()
     finally:
         _undo_on()
 
 
 def uv_checker_repeat(value):
-    SETTINGS["checker_repeat"] = int(value)
-    p2d = CHECKER_MAT + "_p2d"
-    if cmds.objExists(p2d):
-        _undo_off()
-        try:
-            cmds.setAttr(p2d + ".repeatU", int(value))
-            cmds.setAttr(p2d + ".repeatV", int(value))
-        finally:
-            _undo_on()
+    SETTINGS[_checker_repeat_key()] = int(value)
+    _checker_refresh()
+
+
+def uv_checker_style(style, image=None):
+    """換圖樣，記住選擇；已經貼在模型上的會馬上跟著換。"""
+    SETTINGS["checker_style"] = style
+    if image:
+        SETTINGS["checker_image"] = image
+    if IN_MAYA:
+        cmds.optionVar(stringValue=(CHECKER_STYLE_OPTVAR, style))
+        cmds.optionVar(stringValue=(CHECKER_IMAGE_OPTVAR, SETTINGS["checker_image"]))
+    _checker_refresh()
+
+
+def _checker_refresh():
+    if not cmds.objExists(CHECKER_MAT):
+        return
+    _undo_off()
+    try:
+        _checker_update()
+    except Exception as e:
+        _warn(u"換不了檢查圖樣：%s" % e)
+    finally:
+        _undo_on()
 
 
 def uv_show_seams(on):
@@ -4539,13 +4703,27 @@ if QtWidgets is not None:
 
             lay.addSpacing(8)
             lay.addWidget(StepHeader(4, u"檢查", u"貼上棋盤格：格子大小一致、沒有拉長就是好的 UV"))
-            self.btn_checker = _action("checker", u"棋盤格", u"貼上棋盤格材質；再按一次還原", uv_checker, True)
+            self.btn_checker = _action("checker", u"棋盤格", u"貼上檢查圖樣；再按一次還原成原本的材質", uv_checker, True)
             self.btn_seams = _action("eye", u"顯示接縫", u"在模型上把 UV 接縫畫粗", uv_show_seams, True)
             lay.addWidget(_hrow(32, self.btn_checker, self.btn_seams))
-            self.spin_rep = _spin(SETTINGS["checker_repeat"], 1, 128)
+            self.cmb_checker = QtWidgets.QComboBox()
+            self.cmb_checker.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.cmb_checker.setMinimumContentsLength(10)
+            self.cmb_checker.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            self.cmb_checker.setToolTip(u"選了會馬上貼到模型上")
+            for key, name in CHECKER_STYLES:
+                self.cmb_checker.addItem(name, key)
+            self.cmb_checker.activated.connect(self._pick_checker)
+            lay.addWidget(_hrow(32, _label(u"圖樣"), self.cmb_checker))
+            self.spin_rep = _spin(1, 1, 128)
             self.spin_rep.valueChanged.connect(uv_checker_repeat)
-            lay.addWidget(_hrow(32, _label(u"格數"), self.spin_rep, "stretch",
+            self.lbl_rep = _label(u"格數")
+            lay.addWidget(_hrow(32, self.lbl_rep, self.spin_rep, "stretch",
                                 _action("uveditor", u"開 UV 編輯器", u"開啟 Maya 的 UV Editor 細修", uv_editor)))
+            self.row_checker_hint = _hrow(32, _label(
+                u"字左右相反：UV 翻面了。方格變長：有拉伸。字的大小差很多：貼圖密度不一致。", "rkHint", wrap=True))
+            lay.addWidget(self.row_checker_hint)
+            self._sync_checker()
 
             lay.addSpacing(8)
             lay.addWidget(StepHeader(5, u"整理", u"把帶子和格子整成整齊的矩形，接回轉移後裂開的 UV"))
@@ -4582,6 +4760,34 @@ if QtWidgets is not None:
             else:
                 self.lbl_gpack.setText(u"裝了免費的 G-Pack 外掛，這裡會多一個開啟它的按鈕")
                 self.btn_gpack.setText(u"下載 G-Pack")
+
+        def _sync_checker(self):
+            """讓圖樣選單、重複次數和說明對上目前的設定。"""
+            style = SETTINGS["checker_style"]
+            image = os.path.basename(SETTINGS["checker_image"])
+            last = self.cmb_checker.count() - 1
+            self.cmb_checker.setItemText(last, u"自己的圖片：%s" % image if image else CHECKER_STYLES[last][1])
+            self.cmb_checker.setCurrentIndex([k for k, _ in CHECKER_STYLES].index(style))
+            self.lbl_rep.setText(u"格數" if style == "checker" else u"重複")
+            self.spin_rep.blockSignals(True)
+            self.spin_rep.setValue(SETTINGS[_checker_repeat_key()])
+            self.spin_rep.blockSignals(False)
+            self.row_checker_hint.setVisible(style != "checker")
+
+        def _pick_checker(self, idx):
+            style = self.cmb_checker.itemData(idx)
+            image = None
+            if style == "image":  # 每次點都讓人重選，按取消就維持原本的圖樣
+                image, _ = QtWidgets.QFileDialog.getOpenFileName(
+                    self, u"選檢查用的圖片", os.path.dirname(SETTINGS["checker_image"]),
+                    u"圖片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.tga)")
+                if not image:
+                    self._sync_checker()
+                    return
+            uv_checker_style(style, image)
+            self._sync_checker()
+            if not self.btn_checker.isChecked() and uv_targets(quiet=True):
+                self.btn_checker.click()
 
         def _gpack_clicked(self):
             if IN_MAYA and gpack_available():
