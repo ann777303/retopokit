@@ -78,7 +78,7 @@ impl<'a> Area<'a> {
                         let along = sub(m.p[m.v[m.next[c] as usize] as usize], m.p[m.v[c] as usize]);
                         let g = m.face[t as usize] as usize;
                         let concave = crate::geom::dot(cross(m.normal[f as usize], m.normal[g]), along) < 0.0;
-                        let w = m.elen[c] * if concave { 1.0 - 0.75 * (2.0 * m.sharp[c]).min(1.0) } else { 1.0 + 0.3 * m.sharp[c] };
+                        let w = if m.like[c] > -9.0 && crate::unwrap::knob("PW", 1.0) > 0.0 { m.cost[c] } else { m.elen[c] * if concave { 1.0 - 0.75 * (2.0 * m.sharp[c]).min(1.0) } else { 1.0 + 0.3 * m.sharp[c] } };
                         pairs.push((i, j, m.elen[c], w));
                     }
                     Some(_) => {}

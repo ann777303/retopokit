@@ -6,6 +6,7 @@
 mod flatten;
 mod geom;
 mod panels;
+mod seams;
 mod parts;
 mod smooth;
 mod surface;
@@ -241,5 +242,22 @@ pub unsafe extern "C" fn rk_unwrap(
         output(part, n_faces)?.copy_from_slice(&r.part);
         *mean.as_mut()? = r.mean;
         Some(r.charts as i64)
+    })
+}
+
+/// 研究用：每條內部邊的線索，拿來和美術師的切線對照。正式版不含這個。
+/// edge 收 (點, 點)，feat 收 seams::N 個數字，score 收像不像切線；要能放 n_ids 條邊。回傳幾條。
+///
+/// # Safety
+/// 陣列長度的規則和 rk_unwrap 一樣。
+#[cfg(feature = "study")]
+#[no_mangle]
+pub unsafe extern "C" fn rk_study(points: *const f64, n_points: usize, counts: *const i32, n_faces: usize, ids: *const i32, n_ids: usize, edge: *mut i32, feat: *mut f32, score: *mut f64) -> i64 {
+    guard(|| {
+        let (e, x, z) = unwrap::study(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?)?;
+        output(edge as *mut [i32; 2], n_ids)?[..e.len()].copy_from_slice(&e);
+        output(feat as *mut [f32; seams::N], n_ids)?[..x.len()].copy_from_slice(&x);
+        output(score, n_ids)?[..z.len()].copy_from_slice(&z);
+        Some(e.len() as i64)
     })
 }

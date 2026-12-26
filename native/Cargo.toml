@@ -10,6 +10,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# 量線索、訓練切線模型時才開
+study = []
+
 [profile.release]
 opt-level = 3
 lto = true

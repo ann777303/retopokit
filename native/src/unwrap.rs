@@ -13,6 +13,17 @@ use std::time::{Duration, Instant};
 
 pub(crate) const NONE: u32 = u32::MAX;
 
+/// 研究時可以用環境變數改的數字；正式版就是後面那個。
+#[cfg(feature = "study")]
+pub(crate) fn knob(name: &str, value: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(value)
+}
+#[cfg(not(feature = "study"))]
+#[inline(always)]
+pub(crate) fn knob(_: &str, value: f64) -> f64 {
+    value
+}
+
 pub struct Options {
     /// 允許的平均拉伸（1.1 = 平均拉長一成）
     pub stretch: f64,
@@ -64,6 +75,8 @@ pub(crate) struct Mesh {
     pub seen: Vec<f64>,
     /// 0 是平的，1 是折 90 度以上
     pub sharp: Vec<f64>,
+    /// 美術師會不會在這裡下刀，0 是一半一半
+    pub like: Vec<f64>,
     pub unit: f64,
 }
 
@@ -145,6 +158,7 @@ impl Mesh {
             cost: vec![0.0; nc],
             seen: vec![0.0; nc],
             sharp: vec![0.0; nc],
+            like: vec![-9.0; nc],
             unit: 0.0,
             p, off, v, face, next, prev, twin, normal, area, tris,
         };
@@ -765,7 +779,7 @@ impl<'a> Work<'a> {
             for c in self.m.corners(f) {
                 let t = self.m.twin[c];
                 if t != NONE && self.chart_of[self.m.face[t as usize] as usize] == other {
-                    s += self.m.cost[c] * (1.0 - 0.5 * self.m.sharp[c]);
+                    s += self.m.cost[c];
                 }
             }
         }
@@ -822,9 +836,9 @@ impl<'a> Work<'a> {
             if self.length(&edges) < 0.18 * small {
                 continue;
             }
-            // 硬邊本來就適合當接縫，要幾乎不變形才值得接
-            let sharp = edges.iter().map(|&c| m.sharp[c as usize] * m.elen[c as usize]).sum::<f64>() / self.length(&edges).max(1e-300);
-            let tight = 1.0 - 0.92 * ((sharp - 0.75) / 0.2).clamp(0.0, 1.0);
+            // 本來就適合當接縫的地方，要幾乎不變形才值得接
+            let like = edges.iter().map(|&c| m.like[c as usize] * m.elen[c as usize]).sum::<f64>() / self.length(&edges).max(1e-300);
+            let tight = 1.0 - 0.92 * (like - knob("TL", -0.5)).clamp(0.0, 1.0);
             // 把 a 轉到貼著 b 的位置當起點
             let (r, t) = self.align(&edges);
             let old = std::mem::take(&mut self.uv);
@@ -2129,7 +2143,7 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     let mirror = if o.symmetric { mirror_of(&m, zero).map(std::sync::Arc::new) } else { None };
     let end = Instant::now() + Duration::from_secs_f64(o.seconds.clamp(0.1, 3600.0));
     // 不同部位（板件）之間當成沒有相連，後面自然會分開拆
-    let part = grouping(&m, mirror.as_deref(), o.kind);
+    let part = grouping(&mut m, mirror.as_deref(), o);
     for c in 0..m.v.len() {
         let t = m.twin[c];
         if t != NONE && part[m.face[c] as usize] != part[m.face[t as usize] as usize] {
@@ -2176,21 +2190,85 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     Some(r)
 }
 
-/// 每個面屬於哪一組：生物依身體部位，道具依板件。
-fn grouping(m: &Mesh, mirror: Option<&Mirror>, kind: Kind) -> Vec<u32> {
+/// 每個相連的部分：(面, 內部邊, 線索)。
+#[allow(clippy::type_complexity)]
+fn clues(m: &Mesh, mirror: Option<&Mirror>) -> Vec<(Vec<u32>, Vec<u32>, Vec<[f32; crate::seams::N]>)> {
     let groups = components(m);
-    if kind == Kind::Whole {
-        return vec![0; m.area.len()];
+    let limbs = crate::parts::label(m, &groups, mirror);
+    groups.into_iter().map(|g| {
+        let count = g.iter().map(|&f| limbs[f as usize]).collect::<HashSet<u32>>().len();
+        let prop = crate::panels::is_prop(m, &g, count);
+        let (e, x) = crate::seams::features(m, &g, &limbs, prop);
+        (g, e, x)
+    }).collect()
+}
+
+#[cfg(feature = "study")]
+#[allow(clippy::type_complexity)]
+pub fn study(points: &[V3], counts: &[i32], ids: &[i32]) -> Option<(Vec<[i32; 2]>, Vec<[f32; crate::seams::N]>, Vec<f64>)> {
+    let m = Mesh::new(points, counts, ids)?;
+    let (mut e, mut x) = (Vec::new(), Vec::new());
+    for (_, c, f) in clues(&m, None) {
+        e.extend(c.iter().map(|&c| [m.v[c as usize] as i32, m.v[m.next[c as usize] as usize] as i32]));
+        x.extend(f);
     }
-    let mut out = if kind == Kind::Prop { vec![0; m.area.len()] } else { crate::parts::label(m, &groups, mirror) };
-    if kind == Kind::Creature {
-        return out;
+    let z = crate::seams::scores(&x);
+    Some((e, x, z))
+}
+
+/// 每個面屬於哪一組，順便算好在每條邊下刀的代價。
+/// 生物依身體部位，再加上美術師多半會切的地方；道具全看美術師多半會切哪裡。
+fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
+    let kind = o.kind;
+    let mut out = vec![0; m.area.len()];
+    let mut next = 0;
+    let all = clues(m, mirror);
+    for (_, edges, x) in &all {
+        for (&c, z) in edges.iter().zip(crate::seams::scores(x)) {
+            for c in [c, m.twin[c as usize]] {
+                let c = c as usize;
+                m.like[c] = z;
+            }
+        }
     }
-    let mut next = out.iter().copied().max().unwrap_or(0);
-    for g in &groups {
-        let count = g.iter().map(|&f| out[f as usize]).collect::<HashSet<u32>>().len();
-        if kind == Kind::Prop || crate::panels::is_prop(m, g, count) {
-            crate::panels::label(m, g, &mut out, &mut next);
+    // 左右對稱的模型，兩邊的判斷要一樣
+    if let Some(s) = mirror {
+        let other = |c: usize| s.corner[m.next[c] as usize];
+        let even: Vec<(usize, f64)> = (0..m.v.len()).filter(|&c| m.twin[c] != NONE && other(c) != NONE && m.twin[other(c) as usize] != NONE)
+            .map(|c| (c, 0.5 * (m.like[c] + m.like[other(c) as usize]))).collect();
+        even.into_iter().for_each(|(c, z)| m.like[c] = z);
+    }
+    for (_, edges, _) in &all {
+        for &c in edges {
+            let z = m.like[c as usize].min(m.like[m.twin[c as usize] as usize]);
+            let far = (1.0 + (-z).exp()).ln(); // 越不像切線越大
+            for c in [c, m.twin[c as usize]] {
+                let c = c as usize;
+                m.like[c] = z;
+                m.cost[c] = m.elen[c] * (knob("C0", 0.15) + knob("C1", 0.33) * far);
+                m.seen[c] = m.elen[c] * (knob("S0", 0.1) + knob("S1", 0.4) * far);
+            }
+        }
+    }
+    let groups: Vec<Vec<u32>> = all.iter().map(|q| q.0.clone()).collect();
+    let limbs = if matches!(kind, Kind::Auto | Kind::Creature) && knob("LIMB", 1.0) > 0.0 { crate::parts::label(m, &groups, mirror) } else { vec![0; m.area.len()] };
+    for (g, edges, _) in all {
+        let count = g.iter().map(|&f| limbs[f as usize]).collect::<HashSet<u32>>().len();
+        let body = kind == Kind::Creature || kind == Kind::Auto && count > 1 && !crate::panels::is_prop(m, &g, count);
+        // 身體部位之間一定分開
+        let score: Vec<f64> = edges.iter().map(|&c| {
+            let (f, h) = (m.face[c as usize], m.face[m.twin[c as usize] as usize]);
+            m.like[c as usize] + if body && limbs[f as usize] != limbs[h as usize] { knob("LB", 1e6) } else { 0.0 }
+        }).collect();
+        let limit = match kind {
+            Kind::Whole => f64::INFINITY,
+            // 滑桿往「少切」拉，就要更像切線才切；生物已經依部位分開，其他地方少切一點
+            _ => (if body { knob("BC", -0.5) } else { knob("BP", -0.7) }) + knob("SL", 1.0) * ((o.stretch - 1.0) / 0.12).clamp(0.1, 10.0).ln(),
+        };
+        let home = crate::seams::regions(m, &g, &edges, &score, limit, knob("LAM", 0.03));
+        let mut names: HashMap<u32, u32> = HashMap::new();
+        for (&f, h) in g.iter().zip(home) {
+            out[f as usize] = *names.entry(h).or_insert_with(|| { next += 1; next });
         }
     }
     out

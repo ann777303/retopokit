@@ -346,6 +346,11 @@ class NativeTest(unittest.TestCase):
         n, part = groups(pts, faces)
         self.assertEqual((n, len(set(part))), (6, 6))
         self.assertEqual(len(set(part[:6])), 6)
+        # 倒角粗細、箱子長寬不同，都一樣是六片
+        for w in (0.01, 0.03, 0.1, 0.15):
+            for sx, sy, sz in ((1, 1, 1), (3, 1, 0.4), (1, 4, 1)):
+                p, f = beveled_box(w)
+                self.assertEqual(groups([(x * sx, y * sy, z * sz) for x, y, z in p], f)[0], 6, (w, sx, sy, sz))
         # 杯子：外壁、內壁、底，外壁是一整條
         lathe = [(0.0, 0.0), (0.4, 0.0), (0.8, 0.0), (0.9, 0.5), (1.0, 1.0), (1.05, 1.6), (0.95, 1.6), (0.9, 1.0),
                  (0.8, 0.5), (0.7, 0.12), (0.35, 0.12), (0.0, 0.12)]
