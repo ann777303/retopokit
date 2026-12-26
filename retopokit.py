@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -1909,7 +1909,7 @@ def _selected_mesh_transform():
     for s in cmds.ls(selection=True, objectsOnly=True) or []:
         node = s
         if cmds.nodeType(node) == "mesh":
-            node = (cmds.listRelatives(node, parent=True) or [node])[0]
+            node = (cmds.listRelatives(node, parent=True, path=True) or [node])[0]
         if _mesh_shape(node):
             return node
     return None
@@ -2538,7 +2538,7 @@ def _selected_meshes(exclude_prefix="retopoKit_"):
     out = []
     for o in cmds.ls(selection=True, objectsOnly=True) or []:
         if cmds.nodeType(o) == "mesh":
-            o = (cmds.listRelatives(o, parent=True) or [o])[0]
+            o = (cmds.listRelatives(o, parent=True, path=True) or [o])[0]
         if _mesh_shape(o) and not o.split("|")[-1].startswith(exclude_prefix) and o not in out:
             out.append(o)
     return out
@@ -2669,7 +2669,7 @@ def bang_shadow(*_):
         return
     obj = faces[0].split(".")[0]
     if cmds.nodeType(obj) == "mesh":
-        obj = cmds.listRelatives(obj, parent=True)[0]
+        obj = cmds.listRelatives(obj, parent=True, path=True)[0]
     keep = set()
     for f in faces:
         m = _IDX_RE.search(f)
@@ -2845,7 +2845,7 @@ def uv_targets(quiet=False):
     for s in cmds.ls(selection=True, objectsOnly=True) or []:
         node = s
         if cmds.nodeType(node) == "mesh":
-            node = (cmds.listRelatives(node, parent=True) or [node])[0]
+            node = (cmds.listRelatives(node, parent=True, path=True) or [node])[0]
         if _mesh_shape(node) and node not in objs:
             objs.append(node)
     if not objs and _retopo_exists():

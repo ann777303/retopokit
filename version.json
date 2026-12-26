@@ -1,6 +1,6 @@
 {
-  "version": "0.9.1",
-  "notes": "「一鍵自動拆 UV」遇到壞掉的 UV（non-manifold UVs）會自動清掉重拆，不再直接失敗；模型本身有問題時，會把有問題的地方選起來",
+  "version": "0.9.2",
+  "notes": "修正場景裡有同名物件時，在面／邊／UV 模式按按鈕沒有反應的問題",
   "native": {
     "core": 1,
     "source": "226d077959bfd107214bddedd08c409c893f9dc8de489f279c84531af6a06da0",
