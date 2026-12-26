@@ -18,9 +18,19 @@ pub struct Options {
     pub stretch: f64,
     /// 左右對稱的模型要不要左右一起切
     pub symmetric: bool,
-    /// 頭、身體、手腳分開拆
-    pub by_part: bool,
+    /// 怎麼分組
+    pub kind: Kind,
     pub seconds: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// 不分組，整個一起拆
+    Whole,
+    /// 每個相連的部分自己判斷是生物還是道具
+    Auto,
+    Creature,
+    Prop,
 }
 
 pub struct Output {
@@ -1926,7 +1936,7 @@ impl Flow {
 }
 
 /// 依方向把相鄰的面併成一群，每群都接近平面。
-fn cluster(m: &Mesh, faces: &[u32], limit: f64) -> Vec<Vec<u32>> {
+pub(crate) fn cluster(m: &Mesh, faces: &[u32], limit: f64) -> Vec<Vec<u32>> {
     struct C {
         area: f64,
         n: V3,
@@ -2118,21 +2128,18 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     };
     let mirror = if o.symmetric { mirror_of(&m, zero).map(std::sync::Arc::new) } else { None };
     let end = Instant::now() + Duration::from_secs_f64(o.seconds.clamp(0.1, 3600.0));
-    // 不同部位之間當成沒有相連，後面自然會分開拆
-    let part = if o.by_part {
-        let part = crate::parts::label(&m, &components(&m), mirror.as_deref());
-        for c in 0..m.v.len() {
-            let t = m.twin[c];
-            if t != NONE && part[m.face[c] as usize] != part[m.face[t as usize] as usize] {
-                m.twin[c] = NONE;
-                m.twin[t as usize] = NONE;
-            }
+    // 不同部位（板件）之間當成沒有相連，後面自然會分開拆
+    let part = grouping(&m, mirror.as_deref(), o.kind);
+    for c in 0..m.v.len() {
+        let t = m.twin[c];
+        if t != NONE && part[m.face[c] as usize] != part[m.face[t as usize] as usize] {
+            m.twin[c] = NONE;
+            m.twin[t as usize] = NONE;
         }
-        part
-    } else {
-        vec![0; nf]
-    };
+    }
     let m = m;
+    // 分組不一定左右完全一樣，重新確認哪些面還對得上
+    let mirror = if mirror.is_some() { mirror_of(&m, zero).map(std::sync::Arc::new) } else { None };
     let parts = components(&m);
     // 每種切法都有拿手的形狀，同時試過再挑
     let (mm, mir, pp) = (&m, &mirror, &parts);
@@ -2167,6 +2174,26 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     let mut r = finish(w)?;
     r.part = part.iter().map(|&p| p as i32).collect();
     Some(r)
+}
+
+/// 每個面屬於哪一組：生物依身體部位，道具依板件。
+fn grouping(m: &Mesh, mirror: Option<&Mirror>, kind: Kind) -> Vec<u32> {
+    let groups = components(m);
+    if kind == Kind::Whole {
+        return vec![0; m.area.len()];
+    }
+    let mut out = if kind == Kind::Prop { vec![0; m.area.len()] } else { crate::parts::label(m, &groups, mirror) };
+    if kind == Kind::Creature {
+        return out;
+    }
+    let mut next = out.iter().copied().max().unwrap_or(0);
+    for g in &groups {
+        let count = g.iter().map(|&f| out[f as usize]).collect::<HashSet<u32>>().len();
+        if kind == Kind::Prop || crate::panels::is_prop(m, g, count) {
+            crate::panels::label(m, g, &mut out, &mut next);
+        }
+    }
+    out
 }
 
 /// 每一群相連的面。
@@ -2223,9 +2250,9 @@ fn slit<'a>(m: &'a Mesh, o: &'a Options, mirror: &Option<std::sync::Arc<Mirror>>
     w.mirror = mirror.clone();
     for part in parts {
         // 有很多直角硬邊的（罐子、箱子）本來就該分片，整個攤開只會拉彎
-        let hard: f64 = part.iter().flat_map(|&f| m.corners(f)).filter(|&c| m.sharp[c] > 0.9).map(|c| 0.5 * m.elen[c]).sum();
+        let hard: f64 = part.iter().flat_map(|&f| m.corners(f)).filter(|&c| m.twin[c] != NONE && m.sharp[c] > 0.9).map(|c| 0.5 * m.elen[c]).sum();
         let area: f64 = part.iter().map(|&f| m.area[f as usize]).sum();
-        if part.len() > 1 && hard < area.sqrt() {
+        if part.len() > 1 && (hard < area.sqrt() || o.kind != Kind::Whole) {
             w.open_up(part);
         }
     }

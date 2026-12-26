@@ -5,6 +5,7 @@
 
 mod flatten;
 mod geom;
+mod panels;
 mod parts;
 mod smooth;
 mod surface;
@@ -202,6 +203,7 @@ pub unsafe extern "C" fn rk_relax(
 }
 
 /// 自動拆 UV。uv 收每個面角的 UV，chart 收每個面屬於哪一塊，part 收屬於哪個部位，mean 收平均拉伸。
+/// kind：0 不分組、1 自動判斷、2 生物（依部位）、3 道具（依板件）。
 /// 回傳有幾塊。
 ///
 /// # Safety
@@ -217,7 +219,7 @@ pub unsafe extern "C" fn rk_unwrap(
     n_ids: usize,
     stretch: f64,
     symmetric: i32,
-    by_part: i32,
+    kind: i32,
     seconds: f64,
     uv: *mut f64,
     chart: *mut i32,
@@ -225,7 +227,14 @@ pub unsafe extern "C" fn rk_unwrap(
     mean: *mut f64,
 ) -> i64 {
     guard(|| {
-        let o = unwrap::Options { stretch, symmetric: symmetric != 0, by_part: by_part != 0, seconds };
+        let kind = match kind {
+            0 => unwrap::Kind::Whole,
+            1 => unwrap::Kind::Auto,
+            2 => unwrap::Kind::Creature,
+            3 => unwrap::Kind::Prop,
+            _ => return None,
+        };
+        let o = unwrap::Options { stretch, symmetric: symmetric != 0, kind, seconds };
         let r = unwrap::unwrap(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?, &o)?;
         output(uv as *mut [f64; 2], n_ids)?.copy_from_slice(&r.uv);
         output(chart, n_faces)?.copy_from_slice(&r.chart);

@@ -117,6 +117,63 @@ def egg(nu=24, nv=18):
     return pts, faces
 
 
+def beveled_box(w=0.06):
+    """每條邊都有一道倒角的箱子。前六個面是大面。"""
+    pts, at = [], {}
+
+    def v(axis, x, y, z):  # 角落 (x, y, z) 在垂直 axis 的那一面上的點
+        c = [x, y, z]
+        q = tuple(c[k] * (1.0 if k == axis else 1.0 - w) for k in range(3))
+        if q not in at:
+            at[q] = len(pts)
+            pts.append(q)
+        return at[q]
+    faces = []
+    for a in range(3):
+        for s in (-1, 1):
+            b, c = (a + 1) % 3, (a + 2) % 3
+            ring = []
+            for t, u in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                p = [0, 0, 0]
+                p[a], p[b], p[c] = s, t, u
+                ring.append(v(a, *p))
+            faces.append(ring if s > 0 else ring[::-1])
+    for a in range(3):  # 沿 a 方向的四條倒角
+        b, c = (a + 1) % 3, (a + 2) % 3
+        for t in (-1, 1):
+            for u in (-1, 1):
+                p, q = [0, 0, 0], [0, 0, 0]
+                p[a], q[a] = -1, 1
+                p[b] = q[b] = t
+                p[c] = q[c] = u
+                ring = [v(b, *p), v(b, *q), v(c, *q), v(c, *p)]
+                faces.append(ring if t * u < 0 else ring[::-1])
+    for x in (-1, 1):
+        for y in (-1, 1):
+            for z in (-1, 1):
+                ring = [v(0, x, y, z), v(1, x, y, z), v(2, x, y, z)]
+                faces.append(ring if x * y * z > 0 else ring[::-1])
+    return pts, faces
+
+
+def turned(profile, n):
+    """把 (半徑, 高度) 這條線繞 Y 軸轉一圈。"""
+    pts, rows = [], []
+    for r, y in profile:
+        if r == 0:
+            pts.append((0.0, y, 0.0))
+            rows.append([len(pts) - 1] * n)
+        else:
+            rows.append(list(range(len(pts), len(pts) + n)))
+            pts += [(r * math.cos(2 * math.pi * k / n), y, r * math.sin(2 * math.pi * k / n)) for k in range(n)]
+    faces = []
+    for lo, hi in zip(rows, rows[1:]):
+        for k in range(n):
+            f = [lo[k], hi[k], hi[(k + 1) % n], lo[(k + 1) % n]]
+            faces.append([i for j, i in enumerate(f) if i != f[j - 1]])
+    return pts, faces
+
+
 def critter(res=30):
     """四條腿、一顆頭、一條尾巴的動物：一團一團的球融在一起，再取表面（四邊面）。
     回傳 (點, 面, 名字→那個部位最遠端的位置)。"""
@@ -270,13 +327,40 @@ class NativeTest(unittest.TestCase):
         for c, p in zip(chart, part):
             self.assertEqual(owner.setdefault(c, p), p)  # 沒有一片跨兩個部位
         self.assertLess(mean, 1.2)
-        # 關掉就不分；箱子、罐子、單片頭髮本來就不分
-        self.assertEqual(len(set(CORE.unwrap(*args, by_part=False)[4])), 1)
+        # 關掉就不分；單片頭髮、一顆頭本來就不分
+        self.assertEqual(len(set(CORE.unwrap(*args, kind=0)[4])), 1)
         lock = tube(lambda a, b: ((0.5 - 0.48 * b) * math.cos(2 * math.pi * a) + b * b, 3 * b,
                                   (0.25 - 0.24 * b) * math.sin(2 * math.pi * a)), 8, 12)
-        can = tube(lambda a, b: (math.cos(2 * math.pi * a), 3 * b, -math.sin(2 * math.pi * a)), 16, 6)
-        for p, f in (lock, can, egg()):
+        for p, f in (lock, egg()):
             self.assertEqual(len(set(CORE.unwrap(p, [len(x) for x in f], [i for x in f for i in x], 1.12)[4])), 1)
+
+    def test_unwrap_props_by_panel(self):
+        def groups(pts, faces, **k):
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12, **k)
+            self.assertClean(faces, uv)
+            self.assertLess(mean, 1.2)
+            return n, part
+
+        # 有倒角的箱子：六個面，倒角跟著旁邊的面，不會自己一條
+        pts, faces = beveled_box()
+        n, part = groups(pts, faces)
+        self.assertEqual((n, len(set(part))), (6, 6))
+        self.assertEqual(len(set(part[:6])), 6)
+        # 杯子：外壁、內壁、底，外壁是一整條
+        lathe = [(0.0, 0.0), (0.4, 0.0), (0.8, 0.0), (0.9, 0.5), (1.0, 1.0), (1.05, 1.6), (0.95, 1.6), (0.9, 1.0),
+                 (0.8, 0.5), (0.7, 0.12), (0.35, 0.12), (0.0, 0.12)]
+        pts, faces = turned(lathe, 24)
+        n, part = groups(pts, faces)
+        self.assertLessEqual(n, 6)
+        side = [k for k, f in enumerate(faces) if all(rk.v_len((pts[i][0], 0, pts[i][2])) > 0.79 for i in f)
+                and k < 24 * 5]
+        self.assertEqual(len(set(part[k] for k in side)), 1)
+        # 指定成道具、不分組都可以
+        pts, faces = beveled_box()
+        self.assertEqual(groups(pts, faces, kind=3)[0], 6)
+        self.assertEqual(len(set(groups(pts, faces, kind=0)[1])), 1)
+        with self.assertRaises(rk.NativeError):
+            groups(pts, faces, kind=9)
 
     def test_unwrap_slider_and_bad_meshes(self):
         pts, faces = egg(16, 12)
