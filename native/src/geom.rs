@@ -13,6 +13,16 @@ pub fn dot(a: V3, b: V3) -> f64 {
 }
 
 #[inline]
+pub fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+#[inline]
+pub fn len(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+#[inline]
 pub fn lerp(a: V3, b: V3, t: f64) -> V3 {
     [
         a[0] + (b[0] - a[0]) * t,

@@ -74,12 +74,13 @@ pub fn average_on_surface(
     snap_every: usize,
     surface: &Surface,
 ) {
+    let mut side: Vec<V3> = ids.iter().map(|&i| surface.facing(pos[i as usize])).collect();
     let mut done = 0;
     while done < iterations {
         let step = snap_every.min(iterations - done);
         average(pos, nb, ids, step, -1.0);
-        for &i in ids {
-            pos[i as usize] = surface.closest(pos[i as usize]);
+        for (&i, n) in ids.iter().zip(&mut side) {
+            pos[i as usize] = surface.closest_same_side(pos[i as usize], n);
         }
         done += step;
     }
@@ -95,16 +96,17 @@ pub fn relax(
     surface: Option<&Surface>,
 ) {
     let mut new = Vec::with_capacity(ids.len());
+    let mut side: Vec<V3> = surface.map_or(Vec::new(), |s| ids.iter().map(|&i| s.facing(pos[i as usize])).collect());
     for _ in 0..iterations {
         new.clear();
-        new.extend(ids.iter().map(|&i| {
+        new.extend(ids.iter().enumerate().map(|(k, &i)| {
             let i = i as usize;
             let list = nb.of(i);
             if list.is_empty() {
                 return pos[i];
             }
             let p = lerp(pos[i], mean(pos, list), strength);
-            surface.map_or(p, |s| s.closest(p))
+            surface.map_or(p, |s| s.closest_same_side(p, &mut side[k]))
         }));
         for (&i, &p) in ids.iter().zip(&new) {
             pos[i as usize] = p;

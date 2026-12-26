@@ -97,6 +97,52 @@ class FakeSurface(object):
         return closest_brute_force(self.pts, self.tris, p)
 
 
+def tube(fn, nu, nv, closed=True):
+    """fn(a, b) 掃出來的四邊面；closed 表示 a 繞一圈接回來。"""
+    w = nu if closed else nu + 1
+    pts = [fn(i / float(nu), j / float(nv)) for j in range(nv + 1) for i in range(w)]
+    faces = [[j * w + i, j * w + (i + 1) % w, (j + 1) * w + (i + 1) % w, (j + 1) * w + i]
+             for j in range(nv) for i in range(nu)]
+    return pts, faces
+
+
+def egg(nu=24, nv=18):
+    """下面開口的蛋形（像頭），正面朝 +Z，左右對稱。"""
+    def fn(a, b):
+        t = math.pi * (0.85 - 0.84 * b)
+        r = math.sin(t)
+        return 0.8 * r * math.cos(2 * math.pi * a), math.cos(t), -r * math.sin(2 * math.pi * a)
+    pts, faces = tube(fn, nu, nv)
+    faces.append([nv * nu + i for i in range(nu)])
+    return pts, faces
+
+
+def overlapping_pairs(tris):
+    """面積有重疊的三角形有幾對（分離軸判斷）。"""
+    def apart(p, q):
+        for t in (p, q):
+            for i in range(3):
+                (ax, ay), (bx, by), (cx, cy) = t[i], t[(i + 1) % 3], t[(i + 2) % 3]
+                nx, ny = ay - by, bx - ax
+                side = nx * (cx - ax) + ny * (cy - ay)
+                if side < 0:
+                    nx, ny = -nx, -ny
+                l = math.hypot(nx, ny) or 1.0
+                other = q if t is p else p
+                if max(nx * (x - ax) + ny * (y - ay) for x, y in other) / l < 1e-9:
+                    return True
+        return False
+    return sum(not apart(p, q) for i, p in enumerate(tris) for q in tris[i + 1:])
+
+
+def corner_tris(faces, uv):
+    out, k = [], 0
+    for f in faces:
+        out += [(uv[k], uv[k + i], uv[k + i + 1]) for i in range(1, len(f) - 1)]
+        k += len(f)
+    return out
+
+
 class NativeTest(unittest.TestCase):
     def setUp(self):
         rk._NATIVE.update(core=CORE, error=u"", enabled=True)
@@ -115,6 +161,126 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(list(a), list(b))  # 索引和順序都要一樣
         worst = max(abs(x - y) for k in a for x, y in zip(a[k], b[k]))
         self.assertLessEqual(worst, tol)
+
+    def unwrap(self, pts, faces, split=0.5):
+        uv, chart, n, mean = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f],
+                                         rk.split_to_stretch(split))
+        self.assertEqual(sorted(set(chart)), list(range(n)))
+        self.assertTrue(all(-1e-9 <= c <= 1 + 1e-9 for p in uv for c in p))
+        return uv, chart, n, mean
+
+    def assertClean(self, faces, uv):
+        """沒有翻面，也沒有任何地方重疊。"""
+        tris = corner_tris(faces, uv)
+        area = [(b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) for a, b, c in tris]
+        self.assertGreater(min(area), 0)
+        self.assertEqual(overlapping_pairs(tris), 0)
+
+    def test_unwrap_head_keeps_the_face_whole(self):
+        pts, faces = egg()
+        uv, chart, n, mean = self.unwrap(pts, faces)
+        self.assertClean(faces, uv)
+        self.assertLessEqual(n, 3)
+        self.assertLess(mean, 1.25)
+        front = set(c for f, c in zip(faces, chart) if min(pts[i][2] for i in f) > 0.35)
+        self.assertEqual(len(front), 1)  # 正面沒有被切開
+
+    def test_unwrap_hard_edges_stay_flat(self):
+        pts, faces = tube(lambda a, b: (math.cos(2 * math.pi * a), 3 * b, -math.sin(2 * math.pi * a)), 16, 6)
+        faces += [list(range(16))[::-1], [6 * 16 + i for i in range(16)]]
+        uv, chart, n, mean = self.unwrap(pts, faces)
+        self.assertClean(faces, uv)
+        self.assertEqual(n, 3)  # 管身和上下兩個蓋子
+        self.assertLess(mean, 1.02)
+
+    def test_unwrap_slider_and_bad_meshes(self):
+        pts, faces = egg(16, 12)
+        self.assertLess(self.unwrap(pts, faces, 0.0)[2], self.unwrap(pts, faces, 1.0)[2])
+        messy = [f[::-1] if k % 7 == 0 else f for k, f in enumerate(faces)] + faces[:5]  # 翻面、重複的面
+        self.assertEqual(self.unwrap(pts, messy)[2], self.unwrap(pts, faces)[2])
+        fin = faces + [[faces[40][0], faces[40][1], len(pts)]]  # 三個面共用一條邊
+        self.unwrap(pts + [(0.0, 0.0, 3.0)], fin)
+        flat = [(0.0, 0.0, 0.0)] * 4
+        self.assertRaises(rk.NativeError, CORE.unwrap, flat, [4], [0, 1, 2, 3], 1.12)
+        self.assertRaises(rk.NativeError, CORE.unwrap, pts, [3], [0, 1, 99999], 1.12)
+
+    def test_square_shell(self):
+        def shell(fn, nu, nv):
+            pts, faces = tube(fn, nu, nv, closed=False)
+            return dict(enumerate(pts)), faces
+        # 疏密不均的格子：方正化後比例要和 3D 一樣
+        pts, faces = shell(lambda a, b: (4 * a ** 2.2, 2 * b ** 1.8, 0.0), 10, 6)
+        rnd = random.Random(4)
+        old = dict((i, (0.3 + 0.05 * p[0] + rnd.uniform(-.004, .004), 0.4 + 0.05 * p[1])) for i, p in pts.items())
+        new, how = rk.square_shell(old, faces, pts)
+        self.assertEqual(how, "grid")
+        q, flipped = rk.shell_quality(new, faces, pts)
+        self.assertLess(q, 1.001)
+        self.assertEqual(flipped, 0)
+        self.assertEqual(len(set(round(new[i][1], 9) for i in range(11))), 1)  # 一排真的是直的
+        # 一頭尖的髮片：不硬撐成長方形
+        pts, faces = shell(lambda a, b: ((a - 0.5) * (1.05 - b), 4 * b, 0.0), 4, 10)
+        new, how = rk.square_shell(dict((i, p[:2]) for i, p in pts.items()), faces, pts)
+        self.assertEqual(how, "taper")
+        self.assertLess(rk.shell_quality(new, faces, pts)[0], 1.1)
+        # L 形也能整；沒切開的管子不是格子
+        pts, faces = shell(lambda a, b: (6 * a, 6 * b, 0.0), 6, 6)
+        el = [f for k, f in enumerate(faces) if not (k % 6 > 2 and k // 6 > 2)]
+        self.assertTrue(rk.grid_coords(el))
+        self.assertIsNone(rk.grid_coords(tube(lambda a, b: (a, b, 0.0), 8, 3)[1]))
+
+    def test_square_shell_does_not_force_round_islands(self):
+        pts, faces = egg()
+        uv, chart, _, _ = self.unwrap(pts, faces, 0.0)
+        ids, pos, p3, shell, k = {}, {}, {}, [], 0
+        for f, c in zip(faces, chart):
+            row = []
+            for i in f:
+                v = ids.setdefault((i, uv[k]), len(ids))
+                pos[v], p3[v] = uv[k], pts[i]
+                row.append(v)
+                k += 1
+            if c == chart[0]:
+                shell.append(row)
+        used = set(i for f in shell for i in f)
+        pos = dict((i, pos[i]) for i in used)
+        self.assertIsNone(rk.square_shell(pos, shell, p3)[0])  # 沒選就不動它
+        new, how = rk.square_shell(pos, shell, p3, chosen=True)
+        self.assertEqual(how, "upright")
+        self.assertAlmostEqual(rk.shell_quality(new, shell, p3)[0], rk.shell_quality(pos, shell, p3)[0], 6)
+
+    def test_new_collisions(self):
+        a, b, far = (0.1, 0.1, 0.3, 0.3), (0.35, 0.1, 0.5, 0.3), (0.7, 0.7, 0.8, 0.8)
+        self.assertEqual(rk.new_collisions({1: a, 2: b, 3: far}, {1: a, 2: b, 3: far}), 0)
+        self.assertEqual(rk.new_collisions({1: a, 2: b, 3: far}, {1: (0.1, 0.1, 0.4, 0.3), 2: b, 3: far}), 1)
+        self.assertEqual(rk.new_collisions({1: a, 2: b, 3: far}, {1: a, 2: b, 3: (0.7, 0.7, 1.2, 0.8)}), 1)
+
+    def test_seam_edges(self):
+        # 兩個三角形共用邊 (1, 2)：UV 一樣就不是接縫
+        e = {(0, 1): 0, (1, 2): 1, (0, 2): 2, (1, 3): 3, (2, 3): 4}
+        uv = [(0, 0), (1, 0), (0, 1), (1, 0), (1, 1), (0, 1)]
+        self.assertEqual(rk.seam_edges([3, 3], [0, 1, 2, 1, 3, 2], uv, e), [])
+        self.assertEqual(rk.seam_edges([3, 3], [0, 1, 2, 1, 3, 2], uv[:3] + [(3, 0), (1, 1), (0, 1)], e), [1])
+        self.assertEqual(rk._ranges("m", "e", [7, 1, 2, 3]), ["m.e[1:3]", "m.e[7]"])
+
+    def test_snap_stays_on_its_side_of_thin_parts(self):
+        # 厚度 0.02 的薄板：上面的點不能被拉到下面
+        n = 12
+        top = [(i / float(n), 0.02, j / float(n)) for j in range(n + 1) for i in range(n + 1)]
+        tris = []
+        for j in range(n):
+            for i in range(n):
+                a = j * (n + 1) + i
+                tris += [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]
+        m = len(top)
+        pts = top + [(x, 0.0, z) for x, _, z in top]
+        both = tris + [m + t for k in range(0, len(tris), 3) for t in (tris[k], tris[k + 2], tris[k + 1])]
+        s = rk.NativeSurface(CORE, pts, both)
+        # 中間的點鄰居都凹下去，平均後會更靠近下面那一面
+        pos = [(0.5, 0.02, 0.5)] + [(0.5 + dx, -0.05, 0.5 + dz) for dx, dz in ((.1, 0), (-.1, 0), (0, .1), (0, -.1))]
+        nb = [[1, 2, 3, 4], [], [], [], []]
+        self.assertAlmostEqual(CORE.relax(pos, nb, [0], 3, 0.8, s)[0][1], 0.02)
+        self.assertAlmostEqual(CORE.average(pos, nb, [0], 10, -1.0, s, 5)[0][1], 0.02)
 
     def test_box_shell_is_identical(self):
         for n in (2, 7, 25):

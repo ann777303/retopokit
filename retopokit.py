@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.9.3"
+__version__ = "0.10.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -81,7 +81,8 @@ SETTINGS = {
     "checker_image_repeat": 1,  # 彩色數字格／自己的圖片重複幾次（1 = 剛好鋪滿 0～1）
     "checker_style": "checker",  # CHECKER_STYLES 其中一個
     "checker_image": "",    # 自己的圖片路徑
-    "uv_equal": True,       # 方正化時邊界點等距
+    "uv_symmetric": True,   # 一鍵拆 UV 時左右一起切
+    "uv_equal": False,      # 方正化時每格一樣大（不管 3D 的比例）
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
     "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
     "ref_distance": 0.0,    # 三視圖：參考圖離中心多遠（0 = 自動）
@@ -113,7 +114,7 @@ except Exception:
 # 重的運算有兩份：native/ 裡的 Rust 版，和這個檔案裡的 Python 版，結果一樣。
 # 找得到元件就用 Rust；沒有元件、載入失敗或執行出錯，都自動改用 Python。
 # 原始碼在 GitHub 的 native 資料夾，用 ctypes 載入，所以各版本的 Maya 共用同一個檔案。
-NATIVE_CORE = 1  # 要和 native/Cargo.toml 的主版號一樣
+NATIVE_CORE = 2  # 要和 native/Cargo.toml 的主版號一樣
 
 
 def native_platform():
@@ -198,7 +199,9 @@ class NativeCore(object):
                 ("rk_average", [ptr, size, dbl, size, i32, i32, size, i32, size,
                                 size, c.c_double, size], c.c_int64),
                 ("rk_relax", [ptr, dbl, size, i32, i32, size, i32, size,
-                              size, c.c_double], c.c_int64)):
+                              size, c.c_double], c.c_int64),
+                ("rk_unwrap", [dbl, size, i32, size, i32, size, c.c_double, c.c_int32,
+                               c.c_double, dbl, i32, dbl], c.c_int64)):
             fn = getattr(lib, name)
             fn.argtypes = args
             fn.restype = res
@@ -226,6 +229,20 @@ class NativeCore(object):
         if res < 0:
             raise NativeError(u"relax")
         return _rows(p, 3)
+
+
+    def unwrap(self, points, counts, ids, stretch, symmetric=True, seconds=60.0):
+        """自動拆 UV。counts 是每個面幾個角，ids 是攤平的頂點索引。
+        回傳 (每個面角的 UV, 每個面屬於第幾片, 片數, 平均拉伸)。"""
+        p, cnt, idx = _doubles(points), _ints(counts), _ints(ids)
+        uv = _doubles([(0.0, 0.0)]) * len(idx)
+        chart = _ints([0]) * len(cnt)
+        mean = _doubles([(0.0,)])
+        n = self.lib.rk_unwrap(_ptr(p), len(points), _ptr(cnt), len(cnt), _ptr(idx), len(idx),
+                               stretch, 1 if symmetric else 0, seconds, _ptr(uv), _ptr(chart), _ptr(mean))
+        if n < 0:
+            raise NativeError(u"unwrap")
+        return _rows(uv, 2), list(chart), n, mean[0]
 
 
 class NativeSurface(object):
@@ -829,6 +846,265 @@ def box_shell(pos, faces, equal_spacing=True, iterations=3000, strict=False):
         if moved < tol:
             break
     return dict((i, cur[i]) for i in pos), None
+
+
+def tri_stretch(p3, p2):
+    """三角形從 3D 到 UV 的 (大, 小) 兩個方向的縮放，翻面時小的是負的；3D 沒有面積時回傳 None。"""
+    ab, ac = v_sub(p3[1], p3[0]), v_sub(p3[2], p3[0])
+    l = v_len(ab)
+    if l <= 1e-12:
+        return None
+    x = v_dot(ab, ac) / l
+    y2 = v_dot(ac, ac) - x * x
+    if y2 <= 1e-12 * l * l:
+        return None
+    y = math.sqrt(y2)
+    a = ((p2[1][0] - p2[0][0]) / l, (p2[1][1] - p2[0][1]) / l)
+    b = ((p2[2][0] - p2[0][0] - a[0] * x) / y, (p2[2][1] - p2[0][1] - a[1] * x) / y)
+    q = math.hypot(a[0] + b[1], a[1] - b[0])
+    p = math.hypot(a[0] - b[1], a[1] + b[0])
+    return 0.5 * (q + p), 0.5 * (q - p), 0.5 * l * y
+
+
+def shell_quality(pos, faces, points):
+    """回傳 (平均拉伸, 翻面的面數)。拉伸不管整體大小，1 是完全沒變形。
+    pos：{UV 索引: (u, v)}；points：{UV 索引: 3D 位置}。"""
+    data = []
+    signed = 0.0
+    for f in faces:
+        for i in range(1, len(f) - 1):
+            t = (f[0], f[i], f[i + 1])
+            r = tri_stretch([points[k] for k in t], [pos[k] for k in t])
+            if r:
+                data.append(r)
+                signed += r[0] * r[1] * r[2]
+    area = sum(d[2] for d in data)
+    uv_area = sum(d[0] * abs(d[1]) * d[2] for d in data)
+    if area <= 0 or uv_area <= 0:
+        return 99.0, len(data)
+    k = math.sqrt(area / uv_area)
+    way = 1 if signed >= 0 else -1
+    total, flipped = 0.0, 0
+    for s1, s2, a in data:
+        if s2 * way <= 0:
+            flipped += 1
+        total += a * min(max(s1 * k, 1.0 / max(abs(s2) * k, 1e-6)), 20.0)
+    return total / area, flipped
+
+
+def grid_coords(faces):
+    """四邊面的島 → 每個 UV 在格子裡的 (第幾欄, 第幾列)。不是整齊的格子就回傳 None。
+    形狀不用是長方形，L 形、階梯形都可以。"""
+    if any(len(f) != 4 for f in faces):
+        return None
+    edges = {}
+    for k, f in enumerate(faces):
+        for i in range(4):
+            edges.setdefault((f[i], f[(i + 1) % 4]), []).append((k, i))
+    if any(len(v) > 1 for v in edges.values()):
+        return None  # 有面的方向不一致，或同一條邊用了兩次
+    at = {}
+    done = set()
+    todo = [(0, dict(zip(faces[0], ((0, 0), (1, 0), (1, 1), (0, 1)))))]
+    while todo:
+        k, corner = todo.pop()
+        if any(at.get(v, c) != c for v, c in corner.items()):
+            return None  # 繞一圈回來對不上（有極點，或是沒切開的管子）
+        at.update(corner)
+        if k in done:
+            continue
+        done.add(k)
+        f = faces[k]
+        for i in range(4):
+            a, b = f[i], f[(i + 1) % 4]
+            for g, j in edges.get((b, a), ()):
+                if g in done:
+                    continue
+                h = faces[g]
+                (px, py), (qx, qy) = at[b], at[a]  # h 從 b 走到 a，裡面在左手邊
+                nx, ny = -(qy - py), qx - px
+                todo.append((g, {h[j]: (px, py), h[(j + 1) % 4]: (qx, qy),
+                                 h[(j + 2) % 4]: (qx + nx, qy + ny), h[(j + 3) % 4]: (px + nx, py + ny)}))
+    if len(done) != len(faces) or len(set(at.values())) != len(at):
+        return None
+    ox, oy = min(c[0] for c in at.values()), min(c[1] for c in at.values())
+    return dict((v, (c[0] - ox, c[1] - oy)) for v, c in at.items())
+
+
+def _grid_sizes(coords, faces, points):
+    """每一欄的寬、每一列的高：那一欄（列）所有邊的 3D 長度平均。"""
+    cols, rows, seen = {}, {}, set()
+    for f in faces:
+        for i in range(4):
+            a, b = f[i], f[(i + 1) % 4]
+            k = (min(a, b), max(a, b))
+            if k in seen:
+                continue
+            seen.add(k)
+            (xa, ya), (xb, yb) = coords[a], coords[b]
+            d = v_dist(points[a], points[b])
+            if ya == yb:
+                cols.setdefault(min(xa, xb), []).append(d)
+            else:
+                rows.setdefault(min(ya, yb), []).append(d)
+    mean = lambda t: [sum(t[i]) / len(t[i]) for i in range(max(t) + 1)]
+    return mean(cols), mean(rows)
+
+
+def _run_sum(sizes):
+    out = [0.0]
+    for v in sizes:
+        out.append(out[-1] + v)
+    return out
+
+
+def grid_square(coords, faces, points, equal=False):
+    """格子 → 橫平豎直的長方格，欄寬列高照 3D 的長度；equal 為真時每格一樣大。"""
+    cols, rows = _grid_sizes(coords, faces, points)
+    if equal:
+        cols = [sum(cols) / len(cols)] * len(cols)
+        rows = [sum(rows) / len(rows)] * len(rows)
+    x, y = _run_sum(cols), _run_sum(rows)
+    return dict((v, (x[c[0]], y[c[1]])) for v, c in coords.items())
+
+
+def grid_taper(coords, faces, points, axis):
+    """格子 → 拉直，但保留寬窄（例如一頭尖的髮片）。axis=0 讓橫排保持真正的寬度，1 是直排。"""
+    flip = (lambda c: c) if axis == 0 else (lambda c: (c[1], c[0]))
+    lines = {}
+    for v, c in coords.items():
+        i, j = flip(c)
+        lines.setdefault(j, []).append((i, v))
+    cols, rows = _grid_sizes(coords, faces, points)
+    y = _run_sum(rows if axis == 0 else cols)
+    out = {}
+    for j, line in lines.items():
+        line.sort()
+        if [i for i, _ in line] != list(range(line[0][0], line[0][0] + len(line))):
+            return None  # 中間斷開的形狀不適用
+        x = _run_sum([v_dist(points[line[k][1]], points[line[k + 1][1]]) for k in range(len(line) - 1)])
+        for (_, v), u in zip(line, x):
+            out[v] = flip((u - x[-1] * 0.5, y[j]))
+    return out
+
+
+def upright_shell(pos):
+    """把島轉到最省空間的角度，形狀不變。"""
+    pts = sorted(set(pos.values()))
+    if len(pts) < 3:
+        return dict(pos)
+
+    def half(seq):
+        out = []
+        for p in seq:
+            while len(out) > 1 and ((out[-1][0] - out[-2][0]) * (p[1] - out[-2][1])
+                                    - (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(p)
+        return out[:-1]
+    hull = half(pts) + half(reversed(pts))
+    best = None
+    for i in range(len(hull)):
+        (ax, ay), (bx, by) = hull[i - 1], hull[i]
+        a = -math.atan2(by - ay, bx - ax)
+        a -= round(a / (math.pi / 2)) * (math.pi / 2)  # 只轉不到 45 度，方向才不會亂掉
+        c, s = math.cos(a), math.sin(a)
+        us = [c * p[0] - s * p[1] for p in hull]
+        vs = [s * p[0] + c * p[1] for p in hull]
+        size = (max(us) - min(us)) * (max(vs) - min(vs))
+        if best is None or size < best[0] - 1e-12:
+            best = (size, c, s)
+    _, c, s = best
+    return dict((k, (c * p[0] - s * p[1], s * p[0] + c * p[1])) for k, p in pos.items())
+
+
+BOX_STRETCH = 1.3  # 方正化後平均拉伸超過這個就不硬拉成長方形
+
+
+def square_shell(pos, faces, points, equal=False, chosen=False):
+    """把一個島整成方正的，但不讓它明顯變形、翻面。
+    chosen：使用者有選這個島（沒選的話只處理四邊面格子）。
+    回傳 (新的 UV, 做法)；做法是 "grid"、"taper"、"box"、"upright"，不處理時是 (None, 原因)。"""
+    coords = grid_coords(faces)
+    if coords:
+        flat = grid_square(coords, faces, points, equal)
+        if equal:
+            new, how = flat, "grid"  # 使用者指定每格一樣大
+        else:
+            tries = [(shell_quality(flat, faces, points)[0], "grid", flat)]
+            if tries[0][0] > BOX_STRETCH:
+                for axis in (0, 1):
+                    t = grid_taper(coords, faces, points, axis)
+                    if t:
+                        q, bad = shell_quality(t, faces, points)
+                        if not bad:
+                            tries.append((q, "taper", t))
+            q, how, new = min(tries, key=lambda t: t[0])
+            if q > max(BOX_STRETCH, shell_quality(pos, faces, points)[0]) + 0.05:
+                new = None
+    else:
+        new = None
+        if not chosen:
+            return None, u"不是四邊面格子"
+        before = shell_quality(pos, faces, points)[0]
+        box, _ = box_shell(pos, faces, equal_spacing=False)
+        if box:
+            q, bad = shell_quality(box, faces, points)
+            if not bad and q <= max(1.0 + (before - 1.0) * 1.3, 1.2):
+                new, how = box, "box"
+    if new is None:
+        if not chosen:
+            return None, u"拉成長方形會變形"
+        new, how = upright_shell(pos), "upright"
+        return _fit_shell(new, pos, faces, points, keep=True), how
+    return _fit_shell(new, pos, faces, points), how
+
+
+def _fit_shell(new, old, faces, points, keep=False):
+    """放回原本的位置和大小（貼圖密度不變），橫直方向和翻轉也跟原本一樣。"""
+    def area(p):
+        return sum(p[f[i]][0] * p[f[(i + 1) % len(f)]][1] - p[f[i]][1] * p[f[(i + 1) % len(f)]][0]
+                   for f in faces for i in range(len(f))) * 0.5
+    a_old, a_new = area(old), area(new)
+    k = 1.0 if keep or not a_new else math.sqrt(abs(a_old / a_new)) or 1.0
+    keys = list(old)
+    if a_old * a_new < 0:  # 原本是翻面的（例如左右共用貼圖），就維持翻面
+        new = dict((i, (-new[i][0], new[i][1])) for i in keys)
+    mid = lambda p: (sum(p[i][0] for i in keys) / len(keys), sum(p[i][1] for i in keys) / len(keys))
+    (ox, oy), (nx, ny) = mid(old), mid(new)
+    if not keep:
+        # 轉 0／90／180／270 度裡最接近原本方向的
+        c = sum((new[i][0] - nx) * (old[i][0] - ox) + (new[i][1] - ny) * (old[i][1] - oy) for i in keys)
+        s = sum((new[i][0] - nx) * (old[i][1] - oy) - (new[i][1] - ny) * (old[i][0] - ox) for i in keys)
+        t = int(round(math.atan2(s, c) / (math.pi / 2))) % 4
+        co, si = ((1, 0), (0, 1), (-1, 0), (0, -1))[t]
+        new = dict((i, (co * new[i][0] - si * new[i][1], si * new[i][0] + co * new[i][1])) for i in keys)
+        nx, ny = mid(new)
+    lo = [min(old[i][n] for i in keys) for n in (0, 1)]
+    hi = [max(old[i][n] for i in keys) for n in (0, 1)]
+    nlo = [min(new[i][n] for i in keys) for n in (0, 1)]
+    nhi = [max(new[i][n] for i in keys) for n in (0, 1)]
+    cx, cy = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
+    mx, my = (nlo[0] + nhi[0]) / 2, (nlo[1] + nhi[1]) / 2
+    return dict((i, (cx + (new[i][0] - mx) * k, cy + (new[i][1] - my) * k)) for i in keys)
+
+
+def _box_of(pos, ids):
+    us, vs = [pos[i][0] for i in ids], [pos[i][1] for i in ids]
+    return min(us), min(vs), max(us), max(vs)
+
+
+def new_collisions(before, after):
+    """外框原本沒碰到、現在碰到的島有幾對，加上跑出 0～1 的島。before、after：{島: 外框}。"""
+    def hit(a, b):
+        e = 1e-6
+        return a[0] < b[2] - e and b[0] < a[2] - e and a[1] < b[3] - e and b[1] < a[3] - e
+    keys = sorted(after)
+    n = sum(1 for i, a in enumerate(keys) for b in keys[i + 1:]
+            if (before[a] != after[a] or before[b] != after[b])
+            and hit(after[a], after[b]) and not hit(before[a], before[b]))
+    inside = lambda b: b[0] >= -1e-4 and b[1] >= -1e-4 and b[2] <= 1.0001 and b[3] <= 1.0001
+    return n + sum(1 for a in keys if inside(before[a]) and not inside(after[a]))
 
 
 def snap_points(snap, points):
@@ -2025,7 +2301,7 @@ def _set_auto_check(value):
 def native_status():
     """給介面看的一句話。"""
     if not _NATIVE["core"]:
-        return u"未使用：%s。目前用 Python 計算，功能一樣，只是比較慢。" % _NATIVE["error"]
+        return u"未使用：%s。目前用 Python 計算會比較慢，一鍵拆 UV 用的是 Maya 內建的切法。" % _NATIVE["error"]
     if not _NATIVE["enabled"]:
         return u"已安裝，但關閉中。目前用 Python 計算。"
     return u"使用中。"
@@ -2100,8 +2376,8 @@ def _offer_native(info):
     ans = cmds.confirmDialog(
         title=u"RetopoKit", button=[u"安裝", u"之後再說"], defaultButton=u"安裝",
         cancelButton=u"之後再說", dismissString=u"之後再說",
-        message=u"要安裝 Rust 加速元件嗎？（約 %d KB）\n\n面數多的時候，平均間距、鬆弛、貼回表面、方正化會快很多。"
-                u"不裝也能用全部功能。" % (entry.get("size", 0) // 1024))
+        message=u"要安裝 Rust 加速元件嗎？（約 %d KB）\n\n新的「一鍵自動拆 UV」需要它，沒裝會用 Maya 內建的切法。"
+                u"平均間距、鬆弛、貼回表面也會快很多。" % (entry.get("size", 0) // 1024))
     if ans == u"安裝":
         _native_install_clicked(info)
 
@@ -2952,14 +3228,141 @@ def uv_reset(*_):
     _uv_chunk("retopoKit_uvReset", go)
 
 
+def split_to_stretch(split):
+    """少切（0）～多切（1）換成允許的平均拉伸。"""
+    return 1.25 - 0.26 * split if split < 0.5 else 1.12 - 0.14 * (split - 0.5)
+
+
+def seam_edges(counts, ids, uv, edge_ids):
+    """兩側 UV 沒接在一起的邊。uv 是每個面角的 UV；edge_ids：{(小頂點, 大頂點): 邊}。"""
+    side, seams = {}, set()
+    k = 0
+    for c in counts:
+        for i in range(c):
+            a, b = k + i, k + (i + 1) % c
+            va, vb = ids[a], ids[b]
+            key, val = ((va, vb), (uv[a], uv[b])) if va < vb else ((vb, va), (uv[b], uv[a]))
+            old = side.setdefault(key, val)
+            if old != val and key in edge_ids:
+                seams.add(edge_ids[key])
+        k += c
+    return sorted(seams)
+
+
+def _ranges(obj, kind, ids):
+    """[1, 2, 3, 7] → ["obj.e[1:3]", "obj.e[7]"]，元件很多時指令才不會太長。"""
+    out = []
+    for i in sorted(ids):
+        if out and out[-1][1] == i - 1:
+            out[-1][1] = i
+        else:
+            out.append([i, i])
+    return ["%s.%s[%d:%d]" % (obj, kind, a, b) if a != b else "%s.%s[%d]" % (obj, kind, a) for a, b in out]
+
+
+def _write_corner_uvs(obj, counts, ids, chart, uv):
+    """把每個面角的 UV 寫進網格：先投影成一整片，再沿接縫切開，最後放到正確位置。"""
+    fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+    edge_ids = {}
+    for e in range(fn.numEdges):
+        a, b = fn.getEdgeVertices(e)
+        edge_ids[(min(a, b), max(a, b))] = e
+    seams = seam_edges(counts, ids, uv, edge_ids)
+    _project(obj)
+    if seams:
+        cmds.polyMapCut(_ranges(obj, "e", seams), constructionHistory=False)
+    if _has_history(obj):
+        # 有歷史（例如已經綁骨架）時 UV 不能整批寫；縫已經切好，交給 Maya 攤平
+        _unfold(obj)
+        return
+
+    def read():
+        """目前每個 UV 要放哪裡，和一個 UV 要放兩個位置的那些片。"""
+        fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+        got, uv_ids = fn.getAssignedUVs()
+        if list(got) != list(counts):
+            raise RuntimeError(u"UV 和面對不起來")
+        new, clash = {}, set()
+        k = 0
+        for f, c in enumerate(counts):
+            for i in range(k, k + c):
+                if max(abs(p - q) for p, q in zip(new.setdefault(uv_ids[i], uv[i]), uv[i])) > 1e-9:
+                    clash.add(chart[f])
+            k += c
+        return new, clash
+    new, clash = read()
+    if clash:
+        # 兩片只在一個點相碰時會共用同一個 UV，把那幾片各自重新投影就會分開
+        for c in sorted(clash):
+            cmds.polyPlanarProjection(_ranges(obj, "f", [f for f, x in enumerate(chart) if x == c]),
+                                      mapDirection="b", constructionHistory=False)
+        if seams:
+            cmds.polyMapCut(_ranges(obj, "e", seams), constructionHistory=False)
+        new, _ = read()
+    _set_uvs(obj, new)
+
+
+def _has_history(obj):
+    return bool(cmds.listConnections(_mesh_shape(obj) + ".inMesh", source=True, destination=False))
+
+
+def _smart_unwrap(obj):
+    """用 Rust 自動拆 UV 並寫回去。回傳 (片數, 平均拉伸)；沒有元件時回傳 None。"""
+    core = native_core()
+    if not core:
+        return None
+    fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+    points = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+    counts, ids = [list(x) for x in fn.getVertices()]
+    try:
+        uv, chart, n, mean = core.unwrap(points, counts, ids, split_to_stretch(float(SETTINGS["uv_seam_split"])),
+                                         SETTINGS["uv_symmetric"])
+    except NativeError:
+        return None  # 這個模型算不了，不代表元件壞了；改用 Maya 內建的
+    _write_corner_uvs(obj, counts, ids, chart, uv)
+    return n, mean
+
+
+def _unfold(obj):
+    _run_u3d("u3dUnfold", obj, ite=1, p=0, bi=1, tf=1, ms=int(SETTINGS["uv_res"]), rs=2)
+
+
+def _layout(obj):
+    res = int(SETTINGS["uv_res"])
+    pad = float(SETTINGS["uv_pad_px"]) / float(res)
+    _run_u3d("u3dLayout", obj, res=max(256, res // 4), scl=1, spc=pad, mar=pad * 0.5, box=(0, 1, 0, 1))
+
+
+NO_CORE_HINT = u"（用的是 Maya 內建的切法，效果比較差。到「設定」分頁裝 Rust 加速元件，就會用新的拆法）"
+
+
+def _report_unwrap(done, old, verb):
+    """拆完的一句話：幾片、變形多少。"""
+    if old:
+        return (UV_REDONE if any(old) else u"") + verb + NO_CORE_HINT
+    n = sum(d[0] for d in done)
+    worst = max(d[1] for d in done)
+    return u"%s：%d 片，平均拉伸 %d%%。接縫不滿意就調「少切／多切」再按一次，或手動切開、縫合" % (
+        verb, n, round((worst - 1.0) * 100))
+
+
 def uv_auto_seams(*_):
     objs = uv_targets()
-    if not objs or not _ensure_unfold3d():
+    if not objs or not (native_core() or _ensure_unfold3d()):
         return
 
     def go():
-        redone = [_auto_seam(o) for o in objs]
-        _info((UV_REDONE if any(redone) else u"") + u"已自動切縫，接著按「展開」")
+        done, old = [], []
+        for o in objs:
+            r = _smart_unwrap(o)
+            if r:
+                done.append(r)
+            elif _ensure_unfold3d():
+                old.append(_auto_seam(o))
+        if old:
+            _info(_report_unwrap(done, old, u"已自動切縫，接著按「展開」"))
+        elif done:
+            _info(_report_unwrap(done, old, u"已自動切縫並攤平，接著按「排版」"))
     _uv_chunk("retopoKit_autoSeam", go)
 
 
@@ -3002,13 +3405,12 @@ def uv_unfold(*_):
     objs = uv_targets()
     if not objs or not _ensure_unfold3d():
         return
-    res = int(SETTINGS["uv_res"])
 
     def go():
         for o in objs:
             if not _has_uvs(o):
                 _project(o)
-            _run_u3d("u3dUnfold", o, ite=1, p=0, bi=1, tf=1, ms=res, rs=2)
+            _unfold(o)
         _info(u"已展開，接著按「排版」")
     _uv_chunk("retopoKit_unfold", go)
 
@@ -3031,12 +3433,10 @@ def uv_layout(*_):
     if not objs or not _ensure_unfold3d():
         return
     res = int(SETTINGS["uv_res"])
-    pad = float(SETTINGS["uv_pad_px"]) / float(res)
 
     def go():
         for o in objs:
-            _run_u3d("u3dLayout", o, res=max(256, res // 4), scl=1, spc=pad, mar=pad * 0.5,
-                     box=(0, 1, 0, 1))
+            _layout(o)
         _info(u"已排進 0～1 範圍，島間距 %d px（以 %d 貼圖計）" % (SETTINGS["uv_pad_px"], res))
     _uv_chunk("retopoKit_layout", go)
 
@@ -3044,23 +3444,33 @@ def uv_layout(*_):
 def uv_auto(*_):
     """一鍵：自動切縫 → 展開 → 排版。"""
     objs = uv_targets()
-    if not objs or not _ensure_unfold3d():
+    if not objs:
         return
-    res = int(SETTINGS["uv_res"])
-    pad = float(SETTINGS["uv_pad_px"]) / float(res)
+    maya_ok = _ensure_unfold3d()
+    if not maya_ok and not native_core():
+        return
 
     def go():
-        redone = False
+        done, old = [], []
         cmds.waitCursor(state=True)
         try:
             for o in objs:
-                redone = _auto_seam(o) or redone
-                _run_u3d("u3dUnfold", o, ite=1, p=0, bi=1, tf=1, ms=res, rs=2)
-                _run_u3d("u3dLayout", o, res=max(256, res // 4), scl=1, spc=pad, mar=pad * 0.5,
-                         box=(0, 1, 0, 1))
+                r = _smart_unwrap(o)
+                if r:
+                    done.append(r)
+                elif maya_ok:
+                    old.append(_auto_seam(o))
+                    _unfold(o)
+                if maya_ok:
+                    try:
+                        _layout(o)
+                    except Exception:
+                        if not r:  # 新拆法本來就排進 0～1 了，排不了更密也能用
+                            raise
         finally:
             cmds.waitCursor(state=False)
-        _info((UV_REDONE if redone else u"") + u"自動拆 UV 完成。打開棋盤格檢查拉伸，接縫位置不滿意就手動切開或縫合再展開一次")
+        if done or old:
+            _info(_report_unwrap(done, old, u"自動拆 UV 完成"))
     _uv_chunk("retopoKit_autoUV", go)
 
 
@@ -3355,45 +3765,68 @@ def _set_uvs(obj, new):
         cmds.polyEditUV("%s.map[%d]" % (obj, i), u=u, v=v, relative=False)
 
 
+def _uv_points(obj, us):
+    """每個 UV 對應的 3D 位置（世界座標）。"""
+    fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+    pts = fn.getPoints(om.MSpace.kWorld)
+    counts, uv_ids = fn.getAssignedUVs()
+    out = [None] * len(us)
+    k = 0
+    for f, c in enumerate(counts):
+        if c:
+            for i, v in zip(uv_ids[k:k + c], fn.getPolygonVertices(f)):
+                out[i] = (pts[v].x, pts[v].y, pts[v].z)
+        k += c
+    return out
+
+
+BOX_WORDS = (("grid", u"%d 個整成方格"), ("box", u"%d 個整成長方形"), ("taper", u"%d 個拉直（保留寬窄）"),
+             ("upright", u"%d 個只轉正（硬拉成方的會變形）"))
+
+
 def uv_box(*_):
-    """方正化：有選 UV／面就整選到的島；沒選就自動找四邊面帶子和格子。"""
+    """方正化：有選 UV／面就整選到的島；沒選就自動整所有四邊面格子。"""
     objs = uv_targets()
     if not objs:
         return
 
     def go():
-        done = skipped = 0
-        reasons = set()
+        count, skipped, packed = {}, {}, False
         for o in objs:
             if not _has_uvs(o):
                 continue
             us, vs, shell_ids, faces_by_shell = _uv_shell_data(o)
+            points = _uv_points(o, us)
             sel = _selected_uv_ids(o)
-            if sel:
-                shells, strict = set(shell_ids[i] for i in sel), False
-            else:
-                shells, strict = set(faces_by_shell.keys()), True
-            for sh in shells:
-                faces = faces_by_shell.get(sh)
-                if not faces:
+            shells = set(shell_ids[i] for i in sel) if sel else set(faces_by_shell)
+            before, after, moved = {}, {}, {}
+            for sh, faces in faces_by_shell.items():
+                ids = set(i for f in faces for i in f)
+                pos = dict((i, (us[i], vs[i])) for i in ids)
+                before[sh] = after[sh] = _box_of(pos, ids)
+                if sh not in shells:
                     continue
-                uvset = set(i for f in faces for i in f)
-                pos = dict((i, (us[i], vs[i])) for i in uvset)
-                new, err = box_shell(pos, faces, equal_spacing=SETTINGS["uv_equal"], strict=strict)
-                if err:
-                    skipped += 1
-                    reasons.add(err)
+                new, how = square_shell(pos, faces, dict((i, points[i]) for i in ids),
+                                        equal=SETTINGS["uv_equal"], chosen=bool(sel))
+                if new is None:
+                    skipped[how] = skipped.get(how, 0) + 1
                     continue
-                _set_uvs(o, new)
-                done += 1
-        if done:
-            msg = u"已方正化 %d 個 UV 島" % done
-            if skipped:
-                msg += u"，跳過 %d 個（%s）" % (skipped, u"、".join(sorted(reasons)))
-            _info(msg)
-        else:
-            _warn(u"沒有可以方正化的 UV 島。沒選東西時只會處理四邊面的帶子和格子；"
-                  u"要整其他形狀的島，先選它的 UV 或面")
+                count[how] = count.get(how, 0) + 1
+                moved.update(new)
+                after[sh] = _box_of(new, ids)
+            if not moved:
+                continue
+            _set_uvs(o, moved)
+            if new_collisions(before, after) and _ensure_unfold3d():
+                _layout(o)
+                packed = True
+        parts = [w % count[k] for k, w in BOX_WORDS if count.get(k)]
+        if not parts:
+            _warn(u"沒有可以方正化的 UV 島。沒選東西時只會處理四邊面的格子；要整其他形狀的島，先選它的 UV 或面")
+            return
+        if skipped:
+            parts.append(u"跳過 %d 個（%s）" % (sum(skipped.values()), u"、".join(sorted(skipped))))
+        _info(u"方正化：" + u"，".join(parts) + (u"。島會互相壓到，已經重新排版" if packed else u""))
     _uv_chunk("retopoKit_box", go)
 
 
@@ -4723,7 +5156,7 @@ if QtWidgets is not None:
             prim = QtWidgets.QPushButton(u"一鍵自動拆 UV")
             prim.setObjectName("rkPrimary")
             prim.setIcon(_draw_icon("auto", 18, color="#10201e", accent="#10201e"))
-            prim.setToolTip(u"自動切縫 → 展開 → 排版，一次完成")
+            prim.setToolTip(u"自動決定接縫、攤平、排版，一次完成。會盡量把縫藏在背面和凹處")
             prim.setCursor(QtCore.Qt.PointingHandCursor)
             prim.clicked.connect(lambda *_: uv_auto())
             lay.addSpacing(4)
@@ -4747,6 +5180,10 @@ if QtWidgets is not None:
             self.sld_split.setValue(int(SETTINGS["uv_seam_split"] * 100))
             self.sld_split.valueChanged.connect(lambda v: SETTINGS.__setitem__("uv_seam_split", v / 100.0))
             lay.addWidget(_hrow(32, _label(u"少切", "rkHint"), self.sld_split, _label(u"多切", "rkHint")))
+            self.chk_sym = QtWidgets.QCheckBox(u"左右對稱的模型，左右一起切")
+            self.chk_sym.setChecked(SETTINGS["uv_symmetric"])
+            self.chk_sym.toggled.connect(lambda v: SETTINGS.__setitem__("uv_symmetric", v))
+            lay.addWidget(_hrow(32, self.chk_sym, "stretch"))
 
             lay.addSpacing(8)
             lay.addWidget(StepHeader(2, u"展開", u"把剪開的部分攤平，讓格子不變形"))
@@ -4795,11 +5232,11 @@ if QtWidgets is not None:
             g5 = QtWidgets.QGridLayout()
             g5.setContentsMargins(32, 0, 0, 0)
             g5.setSpacing(8)
-            g5.addWidget(_action("box", u"方正化", u"選了 UV 島就整它；沒選就自動整所有四邊面帶子和格子", uv_box), 0, 0)
+            g5.addWidget(_action("box", u"方正化", u"選了 UV 島就整它；沒選就自動整所有四邊面格子。會變形太多的不會硬拉", uv_box), 0, 0)
             g5.addWidget(_action("straight", u"對齊成直線", u"選一排 UV 或邊，拉成一條水平或垂直線", uv_straighten), 0, 1)
             g5.addWidget(_action("mergeuv", u"接回裂開的 UV", u"把位置重疊、其實該連在一起的 UV 接回去", uv_merge_splits), 1, 0, 1, 2)
             lay.addLayout(g5)
-            self.chk_equal = QtWidgets.QCheckBox(u"邊界點等距（四邊面網格會變成整齊格子）")
+            self.chk_equal = QtWidgets.QCheckBox(u"每格一樣大（貼圖會拉伸）")
             self.chk_equal.setChecked(SETTINGS["uv_equal"])
             self.chk_equal.toggled.connect(lambda v: SETTINGS.__setitem__("uv_equal", v))
             lay.addWidget(_hrow(32, self.chk_equal, "stretch"))

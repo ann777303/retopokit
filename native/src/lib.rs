@@ -3,9 +3,11 @@
 //!
 //! 每個函式出錯時都回傳 ERROR（或空指標），Python 那邊收到就改用自己的算法。
 
+mod flatten;
 mod geom;
 mod smooth;
 mod surface;
+mod unwrap;
 
 use geom::V3;
 use smooth::Neighbors;
@@ -195,5 +197,36 @@ pub unsafe extern "C" fn rk_relax(
         let pos = output(pos as *mut V3, n)?;
         smooth::relax(pos, &nb, ids, iterations, strength, surface.as_ref());
         Some(iterations as i64)
+    })
+}
+
+/// 自動拆 UV。uv 收每個面角的 UV，chart 收每個面屬於哪一塊，mean 收平均拉伸。
+/// 回傳有幾塊。
+///
+/// # Safety
+/// points 要有 n_points * 3 個數字，counts 有 n_faces 個，ids 有 n_ids 個；
+/// uv 要能放 n_ids * 2 個數字，chart 要能放 n_faces 個。
+#[no_mangle]
+pub unsafe extern "C" fn rk_unwrap(
+    points: *const f64,
+    n_points: usize,
+    counts: *const i32,
+    n_faces: usize,
+    ids: *const i32,
+    n_ids: usize,
+    stretch: f64,
+    symmetric: i32,
+    seconds: f64,
+    uv: *mut f64,
+    chart: *mut i32,
+    mean: *mut f64,
+) -> i64 {
+    guard(|| {
+        let o = unwrap::Options { stretch, symmetric: symmetric != 0, seconds };
+        let r = unwrap::unwrap(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?, &o)?;
+        output(uv as *mut [f64; 2], n_ids)?.copy_from_slice(&r.uv);
+        output(chart, n_faces)?.copy_from_slice(&r.chart);
+        *mean.as_mut()? = r.mean;
+        Some(r.charts as i64)
     })
 }
