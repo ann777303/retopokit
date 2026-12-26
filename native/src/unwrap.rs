@@ -2263,9 +2263,9 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
         let limit = match kind {
             Kind::Whole => f64::INFINITY,
             // 滑桿往「少切」拉，就要更像切線才切；生物已經依部位分開，其他地方少切一點
-            _ => (if body { knob("BC", -0.5) } else { knob("BP", -0.7) }) + knob("SL", 1.0) * ((o.stretch - 1.0) / 0.12).clamp(0.1, 10.0).ln(),
+            _ => (if body { knob("BC", 0.0) } else { knob("BP", -0.7) }) + knob("SL", 1.0) * ((o.stretch - 1.0) / 0.12).clamp(0.1, 10.0).ln(),
         };
-        let home = crate::seams::regions(m, &g, &edges, &score, limit, knob("LAM", 0.03));
+        let home = crate::seams::regions(m, &g, &edges, &score, limit, knob("LAM", 0.03), !body || knob("BB", 0.0) > 0.0);
         let mut names: HashMap<u32, u32> = HashMap::new();
         for (&f, h) in g.iter().zip(home) {
             out[f as usize] = *names.entry(h).or_insert_with(|| { next += 1; next });

@@ -554,13 +554,13 @@ fn grow(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], limit: f64, extra
     (0..n as u32).map(|i| root(&mut up, i)).collect()
 }
 
-/// 分塊：接起來，再把倒角和太不值得的切口收掉。參數和 grow 一樣。
-pub fn regions(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], limit: f64, extra: f64) -> Vec<u32> {
+/// 分塊：接起來，再把倒角和太不值得的切口收掉。參數和 grow 一樣，crisp 是有倒角的道具（不是身體）。
+pub fn regions(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], limit: f64, extra: f64, crisp: bool) -> Vec<u32> {
     let index: HashMap<u32, u32> = faces.iter().enumerate().map(|(i, &f)| (f, i as u32)).collect();
     let ends = |c: u32| (index[&m.face[c as usize]], index[&m.face[m.twin[c as usize] as usize]]);
     let n = faces.len();
     let mut score = score.to_vec();
-    if crate::unwrap::knob("BEVEL", 0.04) > 0.0 {
+    if crisp {
         bevels(m, faces, edges, &mut score);
     }
     let score = &score[..];
