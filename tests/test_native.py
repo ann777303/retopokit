@@ -117,6 +117,69 @@ def egg(nu=24, nv=18):
     return pts, faces
 
 
+def critter(res=30):
+    """四條腿、一顆頭、一條尾巴的動物：一團一團的球融在一起，再取表面（四邊面）。
+    回傳 (點, 面, 名字→那個部位最遠端的位置)。"""
+    ends = {"head": (0.0, 0.62, 0.95), "tail": (0.0, 0.45, -1.15)}
+    bones = [((0, 0, -.45), (0, 0, .45), .30), ((0, .1, .5), (0, .5, .8), .15), ((0, .55, .85), (0, .6, .9), .26),
+             ((0, .15, -.6), (0, .45, -1.1), .08)]
+    for x in (-1, 1):
+        for z in (-1, 1):
+            foot = (x * .34, -.95, z * .42)
+            ends["leg%+d%+d" % (x, z)] = foot
+            bones.append(((x * .24, -.15, z * .42), foot, .12))
+
+    def inside(p):
+        best = 9.0
+        for a, b, r in bones:
+            ab = rk.v_sub(b, a)
+            t = min(max(rk.v_dot(rk.v_sub(p, a), ab) / rk.v_dot(ab, ab), 0.0), 1.0)
+            best = min(best, v_gap(p, rk.v_lerp(a, b, t)) - r)
+        return best
+
+    def v_gap(p, q):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(p, q)))
+    step = 2.8 / res
+    val = {}
+
+    def at(c):
+        if c not in val:
+            val[c] = inside(tuple((k + 0.5) * step - 1.4 for k in c))
+        return val[c]
+    ids, pts, faces = {}, [], []
+
+    def corner(c):
+        """格子裡表面經過的平均位置（Surface Nets）。"""
+        if c not in ids:
+            hit = []
+            cs = [(c[0] + i, c[1] + j, c[2] + k) for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+            for m, a in enumerate(cs):
+                for b in cs[m + 1:]:
+                    if sum(abs(x - y) for x, y in zip(a, b)) == 1 and (at(a) < 0) != (at(b) < 0):
+                        t = at(a) / (at(a) - at(b))
+                        hit.append(tuple((x + (y - x) * t + 0.5) * step - 1.4 for x, y in zip(a, b)))
+            ids[c] = len(pts)
+            pts.append(rk.v_mean(hit))
+        return ids[c]
+    for i in range(1, res - 1):
+        for j in range(1, res - 1):
+            for k in range(1, res - 1):
+                c = (i, j, k)
+                for ax in range(3):
+                    d = tuple(x + (n == ax) for n, x in enumerate(c))
+                    if (at(c) < 0) == (at(d) < 0):
+                        continue
+                    u, v = (ax + 1) % 3, (ax + 2) % 3
+                    ring = []
+                    for a, b in ((1, 1), (0, 1), (0, 0), (1, 0)):
+                        q = list(c)
+                        q[u] -= a
+                        q[v] -= b
+                        ring.append(corner(tuple(q)))
+                    faces.append(ring if at(c) < 0 else ring[::-1])
+    return pts, faces, ends
+
+
 def overlapping_pairs(tris):
     """面積有重疊的三角形有幾對（分離軸判斷）。"""
     def apart(p, q):
@@ -163,7 +226,7 @@ class NativeTest(unittest.TestCase):
         self.assertLessEqual(worst, tol)
 
     def unwrap(self, pts, faces, split=0.5):
-        uv, chart, n, mean = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f],
+        uv, chart, n, mean, _ = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f],
                                          rk.split_to_stretch(split))
         self.assertEqual(sorted(set(chart)), list(range(n)))
         self.assertTrue(all(-1e-9 <= c <= 1 + 1e-9 for p in uv for c in p))
@@ -192,6 +255,28 @@ class NativeTest(unittest.TestCase):
         self.assertClean(faces, uv)
         self.assertEqual(n, 3)  # 管身和上下兩個蓋子
         self.assertLess(mean, 1.02)
+
+    def test_unwrap_animals_by_part(self):
+        pts, faces, ends = critter()
+        args = pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12
+        uv, chart, n, mean, part = CORE.unwrap(*args)
+        self.assertClean(faces, uv)
+        center = [rk.v_mean([pts[i] for i in f]) for f in faces]
+        near = lambda p: min(range(len(faces)), key=lambda k: rk.v_dist(center[k], p))
+        label = dict((k, part[near(p)]) for k, p in ends.items())
+        label["body"] = part[near((0.0, -0.3, 0.0))]
+        self.assertEqual(len(set(label.values())), 7, label)  # 頭、尾巴、四條腿、身體都分開
+        owner = {}
+        for c, p in zip(chart, part):
+            self.assertEqual(owner.setdefault(c, p), p)  # 沒有一片跨兩個部位
+        self.assertLess(mean, 1.2)
+        # 關掉就不分；箱子、罐子、單片頭髮本來就不分
+        self.assertEqual(len(set(CORE.unwrap(*args, by_part=False)[4])), 1)
+        lock = tube(lambda a, b: ((0.5 - 0.48 * b) * math.cos(2 * math.pi * a) + b * b, 3 * b,
+                                  (0.25 - 0.24 * b) * math.sin(2 * math.pi * a)), 8, 12)
+        can = tube(lambda a, b: (math.cos(2 * math.pi * a), 3 * b, -math.sin(2 * math.pi * a)), 16, 6)
+        for p, f in (lock, can, egg()):
+            self.assertEqual(len(set(CORE.unwrap(p, [len(x) for x in f], [i for x in f for i in x], 1.12)[4])), 1)
 
     def test_unwrap_slider_and_bad_meshes(self):
         pts, faces = egg(16, 12)

@@ -11,13 +11,15 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 pub struct Options {
     /// 允許的平均拉伸（1.1 = 平均拉長一成）
     pub stretch: f64,
     /// 左右對稱的模型要不要左右一起切
     pub symmetric: bool,
+    /// 頭、身體、手腳分開拆
+    pub by_part: bool,
     pub seconds: f64,
 }
 
@@ -26,31 +28,33 @@ pub struct Output {
     pub uv: Vec<V2>,
     /// 每個面屬於哪一塊
     pub chart: Vec<i32>,
+    /// 每個面屬於哪個部位
+    pub part: Vec<i32>,
     pub charts: usize,
     /// 平均拉伸
     pub mean: f64,
 }
 
-struct Mesh {
-    p: Vec<V3>,
-    off: Vec<usize>,
-    v: Vec<u32>,
-    face: Vec<u32>,
-    next: Vec<u32>,
-    prev: Vec<u32>,
-    twin: Vec<u32>,
-    normal: Vec<V3>,
-    area: Vec<f64>,
+pub(crate) struct Mesh {
+    pub p: Vec<V3>,
+    pub off: Vec<usize>,
+    pub v: Vec<u32>,
+    pub face: Vec<u32>,
+    pub next: Vec<u32>,
+    pub prev: Vec<u32>,
+    pub twin: Vec<u32>,
+    pub normal: Vec<V3>,
+    pub area: Vec<f64>,
     /// 每個面的三角形，用面角表示
-    tris: Vec<Vec<[u32; 3]>>,
-    elen: Vec<f64>,
+    pub tris: Vec<Vec<[u32; 3]>>,
+    pub elen: Vec<f64>,
     /// 在這條邊切開的代價：越短、越凹、越銳利、越靠背面越便宜
-    cost: Vec<f64>,
+    pub cost: Vec<f64>,
     /// 評分用：這條邊當接縫有多顯眼（正面很扣分）
-    seen: Vec<f64>,
+    pub seen: Vec<f64>,
     /// 0 是平的，1 是折 90 度以上
-    sharp: Vec<f64>,
-    unit: f64,
+    pub sharp: Vec<f64>,
+    pub unit: f64,
 }
 
 impl Mesh {
@@ -156,7 +160,7 @@ impl Mesh {
         Some(m)
     }
 
-    fn corners(&self, f: u32) -> std::ops::Range<usize> {
+    pub fn corners(&self, f: u32) -> std::ops::Range<usize> {
         self.off[f as usize]..self.off[f as usize + 1]
     }
 }
@@ -801,7 +805,9 @@ impl<'a> Work<'a> {
         let m = self.m;
         // 原本就比較鬆的一塊，接上去沒有變差就可以
         let was = (fa.q.mean * fa.area + fb.q.mean * fb.area) / area.max(1e-300) * 1.01;
+        // 零星的碎片寧可多一點變形也要接上去
         let crumb = fa.area.min(fb.area) < 0.003 * m.unit * m.unit;
+        let was = if crumb { was.max(1.0 + (self.limit(area) - 1.0) * 1.3) } else { was };
         for (edges, slit) in options {
             if self.length(&edges) < 0.18 * small {
                 continue;
@@ -1689,8 +1695,8 @@ impl<'a> Work<'a> {
 }
 
 /// 左右對稱的對應關係。
-struct Mirror {
-    face: Vec<u32>,
+pub(crate) struct Mirror {
+    pub face: Vec<u32>,
     corner: Vec<u32>,
     /// 右半邊、左右都對得上的面
     half: Vec<u32>,
@@ -1819,9 +1825,9 @@ impl Ord for Item {
     }
 }
 
-struct Near {
-    d: f64,
-    i: usize,
+pub(crate) struct Near {
+    pub d: f64,
+    pub i: usize,
 }
 impl PartialEq for Near {
     fn eq(&self, o: &Self) -> bool {
@@ -1841,18 +1847,18 @@ impl Ord for Near {
 }
 
 /// 最大流（Dinic），拿來找最便宜的切法。
-struct Flow {
+pub(crate) struct Flow {
     head: Vec<Vec<usize>>,
     to: Vec<usize>,
     cap: Vec<f64>,
 }
 
 impl Flow {
-    fn new(n: usize) -> Flow {
+    pub fn new(n: usize) -> Flow {
         Flow { head: vec![Vec::new(); n], to: Vec::new(), cap: Vec::new() }
     }
 
-    fn link(&mut self, a: usize, b: usize, ab: f64, ba: f64) {
+    pub fn link(&mut self, a: usize, b: usize, ab: f64, ba: f64) {
         self.head[a].push(self.to.len());
         self.to.push(b);
         self.cap.push(ab);
@@ -1877,7 +1883,7 @@ impl Flow {
     }
 
     /// 回傳每個點在不在 s 那一側。
-    fn cut(&mut self, s: usize, t: usize) -> Vec<bool> {
+    pub fn cut(&mut self, s: usize, t: usize) -> Vec<bool> {
         loop {
             let level = self.levels(s);
             if level[t] < 0 {
@@ -2047,7 +2053,7 @@ pub fn unwrap(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Option
         }
         k += c as usize;
     }
-    Some(Output { uv, chart: source.iter().map(|&s| r.chart[s]).collect(), charts: r.charts, mean: r.mean })
+    Some(Output { uv, chart: source.iter().map(|&s| r.chart[s]).collect(), part: source.iter().map(|&s| r.part[s]).collect(), charts: r.charts, mean: r.mean })
 }
 
 /// 法線翻過來的面先倒回來，和鄰居一致，不然會被當成沒接在一起。
@@ -2097,7 +2103,7 @@ fn orient(faces: &mut [Vec<usize>], ids: &[i32]) {
 }
 
 fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Option<Output> {
-    let m = Mesh::new(points, counts, ids)?;
+    let mut m = Mesh::new(points, counts, ids)?;
     let nf = counts.len();
     let zero = {
         let used = ids.iter().map(|&i| points[i as usize][0]);
@@ -2112,6 +2118,21 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     };
     let mirror = if o.symmetric { mirror_of(&m, zero).map(std::sync::Arc::new) } else { None };
     let end = Instant::now() + Duration::from_secs_f64(o.seconds.clamp(0.1, 3600.0));
+    // 不同部位之間當成沒有相連，後面自然會分開拆
+    let part = if o.by_part {
+        let part = crate::parts::label(&m, &components(&m), mirror.as_deref());
+        for c in 0..m.v.len() {
+            let t = m.twin[c];
+            if t != NONE && part[m.face[c] as usize] != part[m.face[t as usize] as usize] {
+                m.twin[c] = NONE;
+                m.twin[t as usize] = NONE;
+            }
+        }
+        part
+    } else {
+        vec![0; nf]
+    };
+    let m = m;
     let parts = components(&m);
     // 每種切法都有拿手的形狀，同時試過再挑
     let (mm, mir, pp) = (&m, &mirror, &parts);
@@ -2143,7 +2164,9 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
             w.put(slot, c.faces.clone(), &uv, c.q);
         }
     }
-    finish(w)
+    let mut r = finish(w)?;
+    r.part = part.iter().map(|&p| p as i32).collect();
+    Some(r)
 }
 
 /// 每一群相連的面。
@@ -2247,7 +2270,7 @@ fn finish(mut w: Work) -> Option<Output> {
         boxes.push((corners, lo, [hi[0] - lo[0], hi[1] - lo[1]]));
     }
     pack(&mut w.uv, &boxes);
-    Some(Output { uv: w.uv, chart, charts: ids.len(), mean: mean / total.max(1e-300) })
+    Some(Output { uv: w.uv, chart, part: Vec::new(), charts: ids.len(), mean: mean / total.max(1e-300) })
 }
 
 /// 讓模型的上方朝上；如果差一點就能貼齊外框，就貼齊外框。

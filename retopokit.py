@@ -82,6 +82,7 @@ SETTINGS = {
     "checker_style": "checker",  # CHECKER_STYLES 其中一個
     "checker_image": "",    # 自己的圖片路徑
     "uv_symmetric": True,   # 一鍵拆 UV 時左右一起切
+    "uv_parts": True,       # 一鍵拆 UV 時頭、身體、手腳分開
     "uv_equal": False,      # 方正化時每格一樣大（不管 3D 的比例）
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
     "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
@@ -200,8 +201,8 @@ class NativeCore(object):
                                 size, c.c_double, size], c.c_int64),
                 ("rk_relax", [ptr, dbl, size, i32, i32, size, i32, size,
                               size, c.c_double], c.c_int64),
-                ("rk_unwrap", [dbl, size, i32, size, i32, size, c.c_double, c.c_int32,
-                               c.c_double, dbl, i32, dbl], c.c_int64)):
+                ("rk_unwrap", [dbl, size, i32, size, i32, size, c.c_double, c.c_int32, c.c_int32,
+                               c.c_double, dbl, i32, i32, dbl], c.c_int64)):
             fn = getattr(lib, name)
             fn.argtypes = args
             fn.restype = res
@@ -231,18 +232,19 @@ class NativeCore(object):
         return _rows(p, 3)
 
 
-    def unwrap(self, points, counts, ids, stretch, symmetric=True, seconds=60.0):
+    def unwrap(self, points, counts, ids, stretch, symmetric=True, by_part=True, seconds=60.0):
         """自動拆 UV。counts 是每個面幾個角，ids 是攤平的頂點索引。
-        回傳 (每個面角的 UV, 每個面屬於第幾片, 片數, 平均拉伸)。"""
+        回傳 (每個面角的 UV, 每個面屬於第幾片, 片數, 平均拉伸, 每個面屬於哪個部位)。"""
         p, cnt, idx = _doubles(points), _ints(counts), _ints(ids)
         uv = _doubles([(0.0, 0.0)]) * len(idx)
-        chart = _ints([0]) * len(cnt)
+        chart, part = _ints([0]) * len(cnt), _ints([0]) * len(cnt)
         mean = _doubles([(0.0,)])
         n = self.lib.rk_unwrap(_ptr(p), len(points), _ptr(cnt), len(cnt), _ptr(idx), len(idx),
-                               stretch, 1 if symmetric else 0, seconds, _ptr(uv), _ptr(chart), _ptr(mean))
+                               stretch, 1 if symmetric else 0, 1 if by_part else 0, seconds,
+                               _ptr(uv), _ptr(chart), _ptr(part), _ptr(mean))
         if n < 0:
             raise NativeError(u"unwrap")
-        return _rows(uv, 2), list(chart), n, mean[0]
+        return _rows(uv, 2), list(chart), n, mean[0], list(part)
 
 
 class NativeSurface(object):
@@ -3307,7 +3309,7 @@ def _has_history(obj):
 
 
 def _smart_unwrap(obj):
-    """用 Rust 自動拆 UV 並寫回去。回傳 (片數, 平均拉伸)；沒有元件時回傳 None。"""
+    """用 Rust 自動拆 UV 並寫回去。回傳 (片數, 平均拉伸, 部位數)；沒有元件時回傳 None。"""
     core = native_core()
     if not core:
         return None
@@ -3315,12 +3317,12 @@ def _smart_unwrap(obj):
     points = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
     counts, ids = [list(x) for x in fn.getVertices()]
     try:
-        uv, chart, n, mean = core.unwrap(points, counts, ids, split_to_stretch(float(SETTINGS["uv_seam_split"])),
-                                         SETTINGS["uv_symmetric"])
+        uv, chart, n, mean, part = core.unwrap(points, counts, ids, split_to_stretch(float(SETTINGS["uv_seam_split"])),
+                                               SETTINGS["uv_symmetric"], SETTINGS["uv_parts"])
     except NativeError:
         return None  # 這個模型算不了，不代表元件壞了；改用 Maya 內建的
     _write_corner_uvs(obj, counts, ids, chart, uv)
-    return n, mean
+    return n, mean, len(set(part))
 
 
 def _unfold(obj):
@@ -3340,10 +3342,11 @@ def _report_unwrap(done, old, verb):
     """拆完的一句話：幾片、變形多少。"""
     if old:
         return (UV_REDONE if any(old) else u"") + verb + NO_CORE_HINT
-    n = sum(d[0] for d in done)
+    n, parts = sum(d[0] for d in done), sum(d[2] for d in done)
+    what = u"%d 組、%d 片" % (parts, n) if SETTINGS["uv_parts"] and parts > 1 else u"%d 片" % n
     worst = max(d[1] for d in done)
-    return u"%s：%d 片，平均拉伸 %d%%。接縫不滿意就調「少切／多切」再按一次，或手動切開、縫合" % (
-        verb, n, round((worst - 1.0) * 100))
+    return u"%s：%s，平均拉伸 %d%%。接縫不滿意就調「少切／多切」再按一次，或手動切開、縫合" % (
+        verb, what, round((worst - 1.0) * 100))
 
 
 def uv_auto_seams(*_):
@@ -5180,6 +5183,11 @@ if QtWidgets is not None:
             self.sld_split.setValue(int(SETTINGS["uv_seam_split"] * 100))
             self.sld_split.valueChanged.connect(lambda v: SETTINGS.__setitem__("uv_seam_split", v / 100.0))
             lay.addWidget(_hrow(32, _label(u"少切", "rkHint"), self.sld_split, _label(u"多切", "rkHint")))
+            self.chk_parts = QtWidgets.QCheckBox(u"人、動物依部位分開拆")
+            self.chk_parts.setToolTip(u"頭、身體、手臂、手、腿、腳、尾巴、耳朵、角各自一組。道具認不出部位，會整個一起拆")
+            self.chk_parts.setChecked(SETTINGS["uv_parts"])
+            self.chk_parts.toggled.connect(lambda v: SETTINGS.__setitem__("uv_parts", v))
+            lay.addWidget(_hrow(32, self.chk_parts, "stretch"))
             self.chk_sym = QtWidgets.QCheckBox(u"左右對稱的模型，左右一起切")
             self.chk_sym.setChecked(SETTINGS["uv_symmetric"])
             self.chk_sym.toggled.connect(lambda v: SETTINGS.__setitem__("uv_symmetric", v))

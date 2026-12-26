@@ -5,6 +5,7 @@
 
 mod flatten;
 mod geom;
+mod parts;
 mod smooth;
 mod surface;
 mod unwrap;
@@ -200,12 +201,12 @@ pub unsafe extern "C" fn rk_relax(
     })
 }
 
-/// 自動拆 UV。uv 收每個面角的 UV，chart 收每個面屬於哪一塊，mean 收平均拉伸。
+/// 自動拆 UV。uv 收每個面角的 UV，chart 收每個面屬於哪一塊，part 收屬於哪個部位，mean 收平均拉伸。
 /// 回傳有幾塊。
 ///
 /// # Safety
 /// points 要有 n_points * 3 個數字，counts 有 n_faces 個，ids 有 n_ids 個；
-/// uv 要能放 n_ids * 2 個數字，chart 要能放 n_faces 個。
+/// uv 要能放 n_ids * 2 個數字，chart、part 要能放 n_faces 個。
 #[no_mangle]
 pub unsafe extern "C" fn rk_unwrap(
     points: *const f64,
@@ -216,16 +217,19 @@ pub unsafe extern "C" fn rk_unwrap(
     n_ids: usize,
     stretch: f64,
     symmetric: i32,
+    by_part: i32,
     seconds: f64,
     uv: *mut f64,
     chart: *mut i32,
+    part: *mut i32,
     mean: *mut f64,
 ) -> i64 {
     guard(|| {
-        let o = unwrap::Options { stretch, symmetric: symmetric != 0, seconds };
+        let o = unwrap::Options { stretch, symmetric: symmetric != 0, by_part: by_part != 0, seconds };
         let r = unwrap::unwrap(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?, &o)?;
         output(uv as *mut [f64; 2], n_ids)?.copy_from_slice(&r.uv);
         output(chart, n_faces)?.copy_from_slice(&r.chart);
+        output(part, n_faces)?.copy_from_slice(&r.part);
         *mean.as_mut()? = r.mean;
         Some(r.charts as i64)
     })
