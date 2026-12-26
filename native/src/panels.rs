@@ -211,19 +211,24 @@ fn flood(m: &Mesh, faces: &[u32], same: &dyn Fn(u32, u32) -> bool) -> Vec<Vec<u3
 fn lids(m: &Mesh, faces: &[u32], area: f64) -> HashMap<u32, usize> {
     let mut out = HashMap::new();
     let axis = match turned(m, faces, area) {
-        Some(k) if !ball(m, faces, area) && {
+        Some(k) if {
             // 要真的有側壁，蓋子才有意義；眼球那種淺淺的透鏡形不用分
             let wall: f64 = faces.iter().filter(|&&f| m.normal[f as usize][k].abs() < 0.4).map(|&f| m.area[f as usize]).sum();
             wall > 0.15 * area
         } => k,
         _ => return out,
     };
+    // 圓滾滾的（頭、眼球、鍋身）只有真的平的底才算蓋子
+    let round = ball(m, faces, area);
     let cap = |f: u32| m.normal[f as usize][axis];
     let kind = |f: u32| if cap(f) > 0.75 { 1 } else if cap(f) < -0.75 { -1 } else { 0 };
     let mut n = 0;
     for part in flood(m, faces, &|a, b| kind(a) == kind(b)) {
         let size: f64 = part.iter().map(|&f| m.area[f as usize]).sum();
         if kind(part[0]) == 0 || size < 0.01 * area || size > 0.7 * area {
+            continue;
+        }
+        if round && part.iter().map(|&f| cap(f).abs() * m.area[f as usize]).sum::<f64>() < 0.97 * size {
             continue;
         }
         // 只有一圈邊界的才是圓盤；燈罩那種環狀的留在側面
@@ -351,7 +356,7 @@ pub fn label(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
                 let short = (around(&near[i]) + open[i]).min(around(&near[j]) + open[j]);
                 let bend = b.bend / b.all.max(1e-300);
                 let full = thin[i] || b.all > 0.6 * width(&near[i], open[i], weight[i]).max(width(&near[j], open[j], weight[j]));
-                if b.all < 0.25 * short && bend < 32.0 && full && best.map_or(true, |x| bend < x.0) {
+                if b.all < 0.25 * short && bend < (if thin[i] { 32.0 } else { 12.0 }) && full && best.map_or(true, |x| bend < x.0) {
                     best = Some((bend, i, j));
                 }
             }
@@ -383,7 +388,9 @@ pub fn label(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
             let mut best: Option<(f64, usize, usize)> = None;
             for i in (0..parts.len()).filter(|&i| thin[i] == narrow && !parts[i].is_empty()) {
                 for (&j, b) in near[i].range(i + 1..) {
-                    if thin[j] == narrow && b.hardness() <= 0.3 && best.map_or(true, |x| soft(b) > x.0) {
+                    // 只碰到一個角的不算
+                    let slim = width(&near[i], open[i], weight[i]).min(width(&near[j], open[j], weight[j]));
+                    if thin[j] == narrow && b.hardness() <= 0.3 && b.all > 0.3 * slim && best.map_or(true, |x| soft(b) > x.0) {
                         best = Some((soft(b), i, j));
                     }
                 }
@@ -396,11 +403,16 @@ pub fn label(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
     // 一圈細邊裡漏掉的幾段：頭尾平順地接著的那一塊已經收了整圈，就跟著它
     loop {
         let mut best: Option<(f64, usize, usize)> = None;
-        for i in (0..parts.len()).filter(|&i| thin[i] && !parts[i].is_empty() && weight[i] < 0.01 * area) {
+        for i in (0..parts.len()).filter(|&i| !parts[i].is_empty() && weight[i] < 0.1 * area && !lid.contains_key(&parts[i][0])) {
             let w = width(&near[i], open[i], weight[i]);
-            for (&j, b) in near[i].iter().filter(|q| weight[*q.0] > weight[i]) {
+            // 寬一點的（鍋子內壁的一段）要是長條，而且是頭尾相接，不是整個長邊貼著
+            let slender = w < 0.075 * (around(&near[i]) + open[i]);
+            let enough = if thin[i] && weight[i] < 0.01 * area { 0.7..f64::INFINITY } else if slender { 1.2..3.0 } else { continue };
+            // 同時貼著好幾面的一整圈框，跟誰都不對，自己留一片
+            let total: f64 = near[i].values().map(soft).sum();
+            for (&j, b) in near[i].iter().filter(|q| weight[*q.0] > weight[i] && !lid.contains_key(&parts[*q.0][0])) {
                 let k = (b.known - b.hard) / w.max(1e-300);
-                if k > 0.7 && best.map_or(true, |x| k > x.0) {
+                if enough.contains(&k) && soft(b) > 0.35 * total && best.map_or(true, |x| k > x.0) {
                     best = Some((k, j, i));
                 }
             }
