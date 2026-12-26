@@ -2,23 +2,23 @@
   "version": "0.10.0",
   "notes": "一鍵拆 UV 整個重寫：臉不會被切開、縫藏在背面、左右對稱、不翻面不重疊（需要 Rust 加速元件，更新後請選「安裝」）。方正化會照 3D 比例，會變形的不硬拉，壓到別的島會自動重排",
   "native": {
-    "core": 1,
-    "source": "226d077959bfd107214bddedd08c409c893f9dc8de489f279c84531af6a06da0",
+    "core": 2,
+    "source": "1377d6ee39fc78c49ac8485fee563f8fa4ad8dcbc0f366e5b4ade15947918c13",
     "files": {
       "linux64": {
-        "path": "native/bin/retopokit_core_v1_linux64.so",
-        "sha256": "cb3af0e59c57ce6ae7db3c3fc2d42825279f5432d2a8a10a99567d503b744d6c",
-        "size": 340496
+        "path": "native/bin/retopokit_core_v2_linux64.so",
+        "sha256": "9983f47bdafc645498adff865e749dfe3b73e22bf79c98dc885972977c5d83a1",
+        "size": 775736
       },
       "macos": {
-        "path": "native/bin/retopokit_core_v1_macos.dylib",
-        "sha256": "83394bd72edb935b98a533a11303e2b4d11324c9f49348d50804491e58ff42aa",
-        "size": 712224
+        "path": "native/bin/retopokit_core_v2_macos.dylib",
+        "sha256": "4227af4b6477375f1dc63a74678d485f6856e8abb9cc5f387849775bf09018d2",
+        "size": 1419280
       },
       "win64": {
-        "path": "native/bin/retopokit_core_v1_win64.dll",
-        "sha256": "9d1f32c296cba43c624633680f8995e691b8c44a002032fb0ef8af1144d11466",
-        "size": 241664
+        "path": "native/bin/retopokit_core_v2_win64.dll",
+        "sha256": "affb8ff4052acba71496b4ea348fb16d88aecb3679c85e408e86edf5511f1b83",
+        "size": 781312
       }
     }
   }
