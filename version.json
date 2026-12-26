@@ -3,22 +3,22 @@
   "notes": "一鍵拆 UV 整個重寫：人和動物依部位分開（頭、身體、手、腳、尾巴、耳朵），道具依板件和硬邊分開（箱子六面、圓柱一條加蓋子、車身側面和車頂分開），臉不會被切開、縫藏在背面、左右對稱、不翻面不重疊（需要 Rust 加速元件，更新後請選「安裝」）。方正化會照 3D 比例，會變形的不硬拉，壓到別的島會自動重排",
   "native": {
     "core": 2,
-    "source": "d6ee8c2b527cd3a461dd8a4cdaca0ae6fa73b20ff3c443536688a358805930f1",
+    "source": "749edcab30e48916e28a003371d9ff0614b11be74166fe6eaa3aeb4816f67737",
     "files": {
       "linux64": {
         "path": "native/bin/retopokit_core_v2_linux64.so",
-        "sha256": "c4bec7872f583a1ad8bc9ee87bce0489b2e531dae27f950a45e92141ab251d4a",
-        "size": 860032
+        "sha256": "b102512cd6d05ffa5de106c54066ab156c1d93b5b9eab9d3cd303ec4e6a2ea14",
+        "size": 933920
       },
       "macos": {
         "path": "native/bin/retopokit_core_v2_macos.dylib",
-        "sha256": "f6cda173543f40a54199f983b843a610deed17f2f6f38a26ab27b7d1867664ca",
-        "size": 1567008
+        "sha256": "e00d96c4724a5cf45c3158254b8ba2298434e925ca62cd9d46f592172c2e03a5",
+        "size": 1665408
       },
       "win64": {
         "path": "native/bin/retopokit_core_v2_win64.dll",
-        "sha256": "86a7622e48f6a969a24c70238422e5ea945893bc6364a4ff15f5d58d3241e0e2",
-        "size": 907776
+        "sha256": "8a36d24e93b35d64f9b22f662d0e923c27fa885d20c516255a05afcfb437c59d",
+        "size": 987136
       }
     }
   }
