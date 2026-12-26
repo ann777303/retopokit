@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -2981,6 +2981,23 @@ def uv_sew(*_):
                                          _info(u"已縫合 %d 條邊" % len(edges))))
 
 
+def uv_sew_all(*_):
+    """把整個模型的 UV 接縫全部縫起來，讓使用者從零開始切。不用選邊。"""
+    objs = uv_targets()
+    if not objs:
+        return
+    todo = [o for o in objs if _has_uvs(o)]
+    if not todo:
+        _warn(u"這個模型還沒有 UV，沒有線可以縫")
+        return
+
+    def go():
+        for o in todo:
+            cmds.polyMapSew(o + ".e[*]", constructionHistory=False)
+        _info(u"已縫合所有線（%d 個物件）。接著選邊按「沿選取的邊切開」，再按「展開」" % len(todo))
+    _uv_chunk("retopoKit_sewAll", go)
+
+
 def uv_unfold(*_):
     objs = uv_targets()
     if not objs or not _ensure_unfold3d():
@@ -4722,6 +4739,8 @@ if QtWidgets is not None:
             g.addWidget(_action("reset", u"重設投影", u"清掉現有 UV，重新做一次平面投影", uv_reset), 0, 1)
             g.addWidget(_action("cut", u"沿選取的邊切開", u"切到邊模式，選邊後按這裡", uv_cut), 1, 0)
             g.addWidget(_action("sew", u"縫合選取的邊", u"把切開的邊接回去", uv_sew), 1, 1)
+            g.addWidget(_action("sew", u"縫合所有線", u"不用選邊，把整個模型的接縫全部縫起來，重新切縫時用。"
+                                                    u"現在的 UV 排版會變掉，可以 Ctrl+Z", uv_sew_all), 2, 0, 1, 2)
             lay.addLayout(g)
             self.sld_split = QtWidgets.QSlider(QtCore.Qt.Horizontal)
             self.sld_split.setRange(0, 100)
