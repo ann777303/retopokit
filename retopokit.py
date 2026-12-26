@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -2855,6 +2855,9 @@ def uv_targets(quiet=False):
     return objs
 
 
+UV_REDONE = u"原本的 UV 有壞掉的地方，已清掉重拆（可以 Ctrl+Z）。"
+
+
 def _has_uvs(obj):
     try:
         return (cmds.polyEvaluate(obj, uvcoord=True) or 0) > 0
@@ -2866,13 +2869,37 @@ def _selected_edges():
     return cmds.filterExpand(selectionMask=32, expand=True) or []
 
 
+def _explain_nonmanifold(error):
+    """Maya 說網格或 UV 是 non-manifold 時，把有問題的地方選起來，換成看得懂的說明。"""
+    in_uv = "non-manifold uv" in str(error).lower()
+    flags = ("nonManifoldUVs", "nonManifoldUVEdges") if in_uv else ("nonManifoldVertices", "nonManifoldEdges")
+    bad = []
+    for o in uv_targets(quiet=True):
+        for f in flags:
+            try:
+                bad += cmds.polyInfo(o, **{f: True}) or []
+            except Exception:
+                pass
+    found = u"，已經選起來" if bad else u""
+    if bad:
+        cmds.select(bad)
+    if in_uv:
+        _warn(u"現有的 UV 有壞掉的地方%s。選模型按「重設投影」，再按「一鍵自動拆 UV」重拆（原本的接縫會清掉）" % found)
+    else:
+        _warn(u"模型有接錯的地方%s，常見的是三個面共用一條邊，或面只用一個點相連。"
+              u"修好再拆，也可以用 Mesh > Cleanup 勾 Nonmanifold geometry" % found)
+
+
 def _uv_chunk(name, func):
     """包一層 undo，跑完通知預覽更新。"""
     cmds.undoInfo(openChunk=True, chunkName=name)
     try:
         return func()
     except Exception as e:
-        _warn(u"執行失敗：%s" % e)
+        if "non-manifold" in str(e).lower():
+            _explain_nonmanifold(e)
+        else:
+            _warn(u"執行失敗：%s" % e)
     finally:
         cmds.undoInfo(closeChunk=True)
         _notify("uv")
@@ -2892,6 +2919,27 @@ def _run_u3d(cmd, obj, **flags):
         return mel.eval('%s %s "%s";' % (cmd, " ".join(parts), obj))
 
 
+def _project(obj):
+    """清掉現有 UV，換成一整片的平面投影。"""
+    cmds.polyPlanarProjection(obj + ".f[*]", mapDirection="b", constructionHistory=False)
+
+
+def _auto_seam(obj):
+    """自動切縫。現有的 UV 壞掉、Maya 不肯切時，清掉重來一次。回傳有沒有清掉。"""
+    if not _has_uvs(obj):
+        _project(obj)
+    flags = dict(s=float(SETTINGS["uv_seam_split"]), p=1)
+    try:
+        _run_u3d("u3dAutoSeam", obj, **flags)
+        return False
+    except Exception as e:
+        if "non-manifold uv" not in str(e).lower():
+            raise
+    _project(obj)
+    _run_u3d("u3dAutoSeam", obj, **flags)
+    return True
+
+
 def uv_reset(*_):
     objs = uv_targets()
     if not objs:
@@ -2899,7 +2947,7 @@ def uv_reset(*_):
 
     def go():
         for o in objs:
-            cmds.polyPlanarProjection(o + ".f[*]", mapDirection="b", constructionHistory=False)
+            _project(o)
         _info(u"已重設成平面投影（%d 個物件）" % len(objs))
     _uv_chunk("retopoKit_uvReset", go)
 
@@ -2910,11 +2958,8 @@ def uv_auto_seams(*_):
         return
 
     def go():
-        for o in objs:
-            if not _has_uvs(o):
-                cmds.polyPlanarProjection(o + ".f[*]", mapDirection="b", constructionHistory=False)
-            _run_u3d("u3dAutoSeam", o, s=float(SETTINGS["uv_seam_split"]), p=1)
-        _info(u"已自動切縫，接著按「展開」")
+        redone = [_auto_seam(o) for o in objs]
+        _info((UV_REDONE if any(redone) else u"") + u"已自動切縫，接著按「展開」")
     _uv_chunk("retopoKit_autoSeam", go)
 
 
@@ -2945,7 +2990,7 @@ def uv_unfold(*_):
     def go():
         for o in objs:
             if not _has_uvs(o):
-                cmds.polyPlanarProjection(o + ".f[*]", mapDirection="b", constructionHistory=False)
+                _project(o)
             _run_u3d("u3dUnfold", o, ite=1, p=0, bi=1, tf=1, ms=res, rs=2)
         _info(u"已展開，接著按「排版」")
     _uv_chunk("retopoKit_unfold", go)
@@ -2988,18 +3033,17 @@ def uv_auto(*_):
     pad = float(SETTINGS["uv_pad_px"]) / float(res)
 
     def go():
+        redone = False
         cmds.waitCursor(state=True)
         try:
             for o in objs:
-                if not _has_uvs(o):
-                    cmds.polyPlanarProjection(o + ".f[*]", mapDirection="b", constructionHistory=False)
-                _run_u3d("u3dAutoSeam", o, s=float(SETTINGS["uv_seam_split"]), p=1)
+                redone = _auto_seam(o) or redone
                 _run_u3d("u3dUnfold", o, ite=1, p=0, bi=1, tf=1, ms=res, rs=2)
                 _run_u3d("u3dLayout", o, res=max(256, res // 4), scl=1, spc=pad, mar=pad * 0.5,
                          box=(0, 1, 0, 1))
         finally:
             cmds.waitCursor(state=False)
-        _info(u"自動拆 UV 完成。打開棋盤格檢查拉伸，接縫位置不滿意就手動切開或縫合再展開一次")
+        _info((UV_REDONE if redone else u"") + u"自動拆 UV 完成。打開棋盤格檢查拉伸，接縫位置不滿意就手動切開或縫合再展開一次")
     _uv_chunk("retopoKit_autoUV", go)
 
 
