@@ -2,23 +2,23 @@
   "version": "0.10.3",
   "notes": "選好幾個物件一起按「排版」或「一鍵自動拆 UV」，會排進同一張 UV，互不重疊、格子大小一致（不共用貼圖時可以取消勾選）。眉毛的眉頭改沿著邊緣打開，不再切到正面（需要 Rust 加速元件，更新後請選「安裝」）",
   "native": {
-    "core": 4,
-    "source": "893be9d0782c059fb6fd5a8490849d72eb73f336317f2345174b6374ec737367",
+    "core": 5,
+    "source": "f17c293b9d504b004dd5561efde8f3174c373549fe4a06a2eb4eb5bf892d7fdd",
     "files": {
       "linux64": {
-        "path": "native/bin/retopokit_core_v4_linux64.so",
-        "sha256": "3f1799030e39948839b952abbb9c85a4c168630199442746874c38177077adc5",
-        "size": 1385424
+        "path": "native/bin/retopokit_core_v5_linux64.so",
+        "sha256": "45f802ff3d2911d4402aac134a95dc8000b1ab9a402bf225a8a3e75e32fbc1c0",
+        "size": 1410776
       },
       "macos": {
-        "path": "native/bin/retopokit_core_v4_macos.dylib",
-        "sha256": "0221f46c03fb50cf0baaea2c7bdbab12bb716f96ce59e9fd3f7e0497cf077134",
-        "size": 2485712
+        "path": "native/bin/retopokit_core_v5_macos.dylib",
+        "sha256": "51b41965a4f9237e358d9ddbe1030479cf510fc4d5a7ad715554f97970d2f438",
+        "size": 2518528
       },
       "win64": {
-        "path": "native/bin/retopokit_core_v4_win64.dll",
-        "sha256": "01c039cd981748425068e53b473615a138f3c96942761114bdce7ab22e5810e6",
-        "size": 1523200
+        "path": "native/bin/retopokit_core_v5_win64.dll",
+        "sha256": "840464824ce787fa795f448972e8de59400f1582643ed134ff6c72eeec859da9",
+        "size": 1553408
       }
     }
   }
