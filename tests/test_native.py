@@ -351,6 +351,41 @@ class NativeTest(unittest.TestCase):
             sole = set(c for c, y, d in zip(chart, level, down) if y < 0.01 and d < 0)
             self.assertEqual(len(sole), 2)  # 腳底一腳一片
 
+    def test_unwrap_eyebrow_in_one_piece(self):
+        """眉毛：有稜角、彎彎的、一頭鈍一頭尖。整條一片，正面沒有接縫。"""
+        def brow(k, blunt):
+            pts, faces, n = [], [], 8
+            for i in range(n):
+                t = i / float(n)
+                w = 0.55 * (blunt + (1 - blunt) * math.sin(min(t / 0.45, 1) * math.pi / 2) if t < 0.45 else 1 - ((t - 0.45) / 0.55) ** 1.6)
+                for j in range(k):
+                    a = 2 * math.pi * (j + 0.5) / k
+                    pts.append((7 * (t - 0.5), 1.2 * (1 - (2 * t - 1) ** 2) + w * math.cos(a), 0.45 * w * math.sin(a) - 1.1 * t * t))
+            pts.append((3.6, -0.1, -1.15))
+            for i in range(n - 1):
+                for j in range(k):
+                    faces.append([i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k, (i + 1) * k + j])
+            faces += [[(n - 1) * k + j, (n - 1) * k + (j + 1) % k, len(pts) - 1] for j in range(k)] + [list(range(k))[::-1]]
+            return pts, faces
+
+        for k, blunt in ((4, 0.45), (6, 0.45), (6, 0.65)):
+            pts, faces = brow(k, blunt)
+            uv, chart, n, mean = self.unwrap(pts, faces)
+            self.assertEqual(n, 1)
+            self.assertLess(mean, 1.18)
+            edges, corner = {}, 0
+            for f in faces:
+                normal = rk.v_cross(rk.v_sub(pts[f[1]], pts[f[0]]), rk.v_sub(pts[f[2]], pts[f[0]]))
+                front = normal[2] / math.sqrt(sum(x * x for x in normal))
+                for i in range(len(f)):
+                    a, b = (f[i], uv[corner + i]), (f[(i + 1) % len(f)], uv[corner + (i + 1) % len(f)])
+                    edges.setdefault(tuple(sorted((a[0], b[0]))), []).append((abs(front), front, sorted((a, b))))
+                corner += len(f)
+            sign = 1 if sum(rk.v_dot(pts[f[0]], rk.v_cross(pts[f[1]], pts[f[2]])) for f in faces) > 0 else -1
+            for two in edges.values():
+                if len(two) == 2 and two[0][2] != two[1][2]:  # 接縫不能兩側都是正面
+                    self.assertFalse(all(sign * s[1] > 0.5 for s in two))
+
     def test_unwrap_props_by_panel(self):
         def groups(pts, faces, **k):
             uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12, **k)

@@ -79,6 +79,8 @@ pub(crate) struct Mesh {
     pub like: Vec<f64>,
     /// 手、腳的面：寧可指尖小一點，也要整片攤開
     pub keep: Vec<bool>,
+    /// 眉毛、髮束這種細長條的面
+    pub slim: Vec<bool>,
     pub unit: f64,
 }
 
@@ -162,6 +164,7 @@ impl Mesh {
             sharp: vec![0.0; nc],
             like: vec![-9.0; nc],
             keep: vec![false; nf],
+            slim: vec![false; nf],
             unit: 0.0,
             p, off, v, face, next, prev, twin, normal, area, tris,
         };
@@ -290,7 +293,9 @@ impl<'a> Work<'a> {
             seam += self.m.corners(f).filter(|&c| !self.sewn[c] && self.m.twin[c] != NONE).map(|c| self.m.seen[c]).sum::<f64>();
         }
         let area = area.max(1e-300);
-        Some(0.5 * seam / area.sqrt() + 0.12 * slots.len() as f64 + 4.0 * (mean / area - 1.0))
+        // 細長條寧可稍微變形，也要整條一片
+        let each = if faces.iter().all(|&f| self.m.slim[f as usize]) { 0.6 } else { 0.12 };
+        Some(0.5 * seam / area.sqrt() + each * slots.len() as f64 + 4.0 * (mean / area - 1.0))
     }
 
     /// 切法二的主體。成功時把這些面放成一片。
@@ -299,8 +304,12 @@ impl<'a> Work<'a> {
         let all: Vec<u32> = faces.iter().flat_map(|&f| m.corners(f)).filter(|&c| m.twin[c] != NONE).map(|c| c as u32).collect();
         self.set_sewn(&all, true);
         let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
-        let keep = faces.iter().all(|&f| m.keep[f as usize]);
-        let limit = if keep { self.limit(area).max(1.16) } else { self.limit(area) };
+        let slim = faces.iter().all(|&f| m.slim[f as usize]);
+        let hand = faces.iter().all(|&f| m.keep[f as usize]);
+        let keep = slim || hand;
+        // 細長條自己就左右對稱時（正中間的一撮頭髮），開一條縫就夠，不用左右各一條
+        let alone = slim && self.mirror.as_ref().is_some_and(|s| faces.contains(&s.face[faces[0] as usize]));
+        let limit = if hand { self.limit(area).max(1.16) } else { self.limit(area) };
         let goal = 1.0 + (limit - 1.0) * 1.1;
         let accept = 1.0 + (limit - 1.0) * 1.5;
         if self.loops_of(faces).is_empty() {
@@ -352,7 +361,7 @@ impl<'a> Work<'a> {
             }
             let mut pick: Option<(f64, Vec<u32>, Option<(Vec<(u32, V2)>, Quality)>)> = None;
             for mut path in ways {
-                if let Some(s) = self.mirror.clone() {
+                if let Some(s) = self.mirror.clone().filter(|_| !alone) {
                     // 不在中線上的切口，左右各切一條
                     let more: Vec<u32> = path.iter().map(|&c| s.corner[m.next[c as usize] as usize]).filter(|&d| d != NONE && m.twin[d as usize] != NONE).collect();
                     if more.len() == path.len() {
@@ -2272,6 +2281,22 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
     let raw = limbs;
     let (dressed, roles) = crate::parts::dress(m, &groups, &raw, mirror);
     for (g, edges, _) in all {
+        if kind != Kind::Whole && crate::parts::strand(m, &g) {
+            // 細長條整條一片，接縫藏在背面和底下
+            next += 1;
+            for &f in &g {
+                out[f as usize] = next;
+                m.slim[f as usize] = true;
+                let n = m.normal[f as usize];
+                for c in m.corners(f) {
+                    let k = 0.2 + (1.0 + dot(n, [0.0, 0.35, 0.94])).powi(2);
+                    m.cost[c] = m.elen[c] * k;
+                    m.seen[c] = m.elen[c] * k;
+                }
+            }
+            level(m, &g);
+            continue;
+        }
         let count = g.iter().map(|&f| raw[f as usize]).collect::<HashSet<u32>>().len();
         let body = kind == Kind::Creature || kind == Kind::Auto && count > 1 && !crate::panels::is_prop(m, &g, count);
         let limbs = if body { &dressed } else { &raw };
@@ -2343,7 +2368,11 @@ fn hide(m: &mut Mesh, faces: &[u32], part: &[u32], roles: &[crate::parts::Role])
             m.seen[c] = m.elen[c] * 0.5 * k;
         }
     }
-    // 一條邊的兩側要算出一樣的代價
+    level(m, faces);
+}
+
+/// 一條邊的兩側要算出一樣的代價。
+fn level(m: &mut Mesh, faces: &[u32]) {
     for c in faces.iter().flat_map(|&f| m.corners(f)).collect::<Vec<usize>>() {
         let t = m.twin[c];
         if t != NONE && (c as u32) < t {

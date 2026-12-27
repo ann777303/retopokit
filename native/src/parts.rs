@@ -96,9 +96,13 @@ impl<'a> Area<'a> {
     }
 
     fn walk(&self, from: usize, limit: f64) -> Vec<f64> {
+        self.walk_all(&[from], limit)
+    }
+
+    fn walk_all(&self, from: &[usize], limit: f64) -> Vec<f64> {
         let mut d = vec![f64::INFINITY; self.verts.len()];
-        d[from] = 0.0;
-        let mut heap = BinaryHeap::from([Near { d: 0.0, i: from }]);
+        from.iter().for_each(|&i| d[i] = 0.0);
+        let mut heap: BinaryHeap<Near> = from.iter().map(|&i| Near { d: 0.0, i }).collect();
         while let Some(Near { d: x, i }) = heap.pop() {
             if x > d[i] {
                 continue;
@@ -936,4 +940,125 @@ fn biggest(m: &Mesh, faces: &HashSet<u32>) -> HashSet<u32> {
         }
     }
     best.1
+}
+
+/// 眉毛、睫毛、髮束這種細長條：一根沒有分岔的管子，頭尾越來越細，不是柱子或箱子。
+/// 這種就算有稜角也不沿著稜線切，整條攤成一片。
+pub fn strand(m: &Mesh, g: &[u32]) -> bool {
+    if g.len() < 8 || g.len() > 4000 {
+        return false;
+    }
+    let a = Area::new(m, g.to_vec());
+    let far = |d: &[f64]| (0..d.len()).max_by(|&i, &j| d[i].total_cmp(&d[j]).then(j.cmp(&i))).unwrap();
+    let start = far(&a.walk(0, f64::INFINITY));
+    // 從端面的整個蓋子開始量，只從一個角量的話每一圈都會是斜的
+    let d = {
+        let d = a.walk(start, f64::INFINITY);
+        let long = d[far(&d)];
+        let at = |i: usize| a.corner[i].iter().map(|&v| d[v as usize]).sum::<f64>() / a.corner[i].len() as f64 / long;
+        let place = |v: usize| m.p[a.verts[v] as usize];
+        let tail = (0..d.len()).filter(|&v| d[v] > 0.25 * long && d[v] < 0.5 * long).collect::<Vec<_>>();
+        let head = (0..d.len()).filter(|&v| d[v] < 0.12 * long).collect::<Vec<_>>();
+        let mean = |l: &[usize]| [0, 1, 2].map(|k| l.iter().map(|&v| place(v)[k]).sum::<f64>() / l.len().max(1) as f64);
+        let out = sub(mean(&head), mean(&tail));
+        let l = len(out).max(1e-300);
+        let lid: HashSet<usize> = (0..g.len()).filter(|&i| at(i) < 0.25 && crate::geom::dot(m.normal[g[i] as usize], out) > 0.8 * l)
+            .flat_map(|i| a.corner[i].iter().map(|&v| v as usize)).collect();
+        if tail.is_empty() || lid.is_empty() { d } else { let mut lid: Vec<usize> = lid.into_iter().collect(); lid.sort_unstable(); a.walk_all(&lid, f64::INFINITY) }
+    };
+    let long = d[far(&d)];
+    if !long.is_finite() || long <= 0.0 {
+        return false;
+    }
+    let girth = a.total / long; // 平均一圈多長
+    if long < 1.5 * girth {
+        return false;
+    }
+    let value: Vec<f64> = a.corner.iter().map(|l| l.iter().map(|&v| d[v as usize]).sum::<f64>() / l.len() as f64 / long).collect();
+    // 有分岔的話，從某個距離切開會變成好幾塊
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); g.len()];
+    for p in &a.pairs {
+        near[p.0].push(p.1);
+        near[p.1].push(p.0);
+    }
+    let whole = |keep: &dyn Fn(usize) -> bool| {
+        let Some(s) = (0..g.len()).find(|&i| keep(i)) else { return true };
+        let mut seen = vec![false; g.len()];
+        seen[s] = true;
+        let mut todo = vec![s];
+        while let Some(i) = todo.pop() {
+            for &j in &near[i] {
+                if keep(j) && !seen[j] {
+                    seen[j] = true;
+                    todo.push(j);
+                }
+            }
+        }
+        (0..g.len()).filter(|&i| keep(i) && !seen[i]).map(|i| a.size[i]).sum::<f64>() < 0.02 * a.total
+    };
+    if !(1..8).all(|k| { let t = k as f64 / 8.0; whole(&|i| value[i] <= t) && whole(&|i| value[i] > t) }) {
+        return false;
+    }
+    // 兩頭：平平的蓋子（柱子、箱子）或開口有多大
+    let center = |lo: f64, hi: f64| {
+        let (mut c, mut w) = ([0.0; 3], 0.0);
+        for i in (0..g.len()).filter(|&i| value[i] >= lo && value[i] <= hi) {
+            let l = &a.corner[i];
+            for &v in l {
+                let p = m.p[a.verts[v as usize] as usize];
+                (0..3).for_each(|k| c[k] += a.size[i] / l.len() as f64 * p[k]);
+            }
+            w += a.size[i];
+        }
+        (w > 0.0).then(|| c.map(|k| k / w))
+    };
+    // 中段最粗的一圈有多長
+    const N: usize = 40;
+    let mut ring = vec![0.0; N + 1];
+    let local: HashMap<u32, usize> = a.verts.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    for &f in g {
+        for t in &m.tris[f as usize] {
+            let mut q = t.map(|c| { let v = m.v[c as usize]; (d[local[&v]] / long * N as f64, m.p[v as usize]) });
+            q.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let [x, y, z] = q;
+            if z.0 - x.0 <= 1e-9 {
+                continue;
+            }
+            let widest = dist2(crate::geom::lerp(x.1, z.1, (y.0 - x.0) / (z.0 - x.0)), y.1).sqrt();
+            for k in x.0.ceil() as usize..=(z.0 as usize).min(N) {
+                let h = k as f64;
+                let part = if h < y.0 { (h - x.0) / (y.0 - x.0) } else if z.0 > y.0 { (z.0 - h) / (z.0 - y.0) } else { 1.0 };
+                ring[k] += widest * part.clamp(0.0, 1.0);
+            }
+        }
+    }
+    let thick = (N / 6..=N - N / 6).map(|k| (ring[k - 1] + ring[k] + ring[k + 1]) / 3.0).fold(girth, f64::max);
+    // 彎的才像眉毛、髮束；直的（刀、木樁）要兩頭都很細才算
+    let spine: Vec<[f64; 3]> = (0..6).filter_map(|k| center(k as f64 / 6.0, (k + 1) as f64 / 6.0)).collect();
+    let bent = {
+        let (p, q) = (spine[0], spine[spine.len() - 1]);
+        let line = sub(q, p);
+        let l = len(line).max(1e-300);
+        spine.iter().map(|&c| len(cross(sub(c, p), line)) / l).fold(0.0, f64::max) > 0.035 * long
+    };
+    let limit = if bent { 0.82 } else { 0.55 } * thick;
+    let mut open = 0;
+    for (lo, hi, tail) in [(0.0, 0.2, (0.2, 0.45)), (0.8, 1.0, (0.55, 0.8))] {
+        let (Some(p), Some(q)) = (center(lo, hi), center(tail.0, tail.1)) else { return false };
+        let out = sub(p, q);
+        let l = len(out).max(1e-300);
+        let flat = |i: usize| value[i] >= lo && value[i] <= hi && crate::geom::dot(m.normal[g[i] as usize], out) > 0.8 * l;
+        let mut rim = a.pairs.iter().filter(|p| flat(p.0) != flat(p.1)).map(|p| p.2).sum::<f64>();
+        let hole: f64 = (0..g.len()).filter(|&i| value[i] >= lo && value[i] <= hi).flat_map(|i| m.corners(g[i])).filter(|&c| m.twin[c] == NONE).map(|c| m.elen[c]).sum();
+        if hole > 0.0 {
+            open += 1;
+            rim = 0.0;
+        }
+        if rim > limit {
+            return false;
+        }
+    }
+    // 開口只能在根部那一頭；兩頭都開的是水管
+    let inside: f64 = (0..g.len()).filter(|&i| value[i] > 0.2 && value[i] < 0.8).flat_map(|i| m.corners(g[i])).filter(|&c| m.twin[c] == NONE).map(|c| m.elen[c]).sum();
+    open < 2 && inside <= 0.0
 }
