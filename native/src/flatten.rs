@@ -508,9 +508,15 @@ pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option
 
 /// 邊界有沒有自己交叉。沒有面翻過去、邊界又不交叉，整塊就不會重疊。
 pub fn overlaps(patch: &Patch, x: &[V2]) -> bool {
+    crossings(patch, x, true).map_or(true, |l| !l.is_empty())
+}
+
+/// 邊界上互相穿過去的線段的端點。整片繞了兩圈疊在一起時回傳 None。
+fn crossings(patch: &Patch, x: &[V2], first: bool) -> Option<Vec<u32>> {
+    let mut hit = Vec::new();
     let segs: Vec<[u32; 2]> = patch.loops.iter().flat_map(|l| (0..l.len()).map(move |i| [l[i], l[(i + 1) % l.len()]])).collect();
     if segs.is_empty() {
-        return false;
+        return Some(hit);
     }
     // 外圈要剛好一個，洞的方向要相反，不然整片可能繞了兩圈疊在一起
     let around = patch.loops.iter().filter(|l| {
@@ -521,7 +527,7 @@ pub fn overlaps(patch: &Patch, x: &[V2]) -> bool {
         }).sum::<f64>() > 0.0
     }).count();
     if around != 1 {
-        return true;
+        return None;
     }
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     let mut total = 0.0;
@@ -548,14 +554,115 @@ pub fn overlaps(patch: &Patch, x: &[V2]) -> bool {
                         continue;
                     }
                     if cross_segments(a, b, x[t[0] as usize], x[t[1] as usize]) {
-                        return true;
+                        hit.extend([s[0], s[1], t[0], t[1]]);
+                        if first {
+                            return Some(hit);
+                        }
                     }
                 }
                 l.push(i);
             }
         }
     }
-    false
+    hit.sort_unstable();
+    hit.dedup();
+    Some(hit)
+}
+
+/// 攤平後如果有地方互相壓到（擠在一起的手指、腳趾），把壓進去的邊推出來，推到不重疊為止。
+/// 附近會稍微變形，品質由呼叫端決定要不要。
+pub fn flatten_apart(patch: &Patch, effort: &Effort) -> Option<(Vec<V2>, Quality)> {
+    let (mut x, _) = flatten(patch, None, &Effort { target: 0.0, ..*effort })?;
+    let tris = rest(patch);
+    let n = patch.pos.len();
+    let whole = 2.0 * tris.iter().map(|t| t.area).sum::<f64>();
+    let segs: Vec<[usize; 2]> = patch.loops.iter().flat_map(|l| (0..l.len()).map(move |i| [l[i] as usize, l[(i + 1) % l.len()] as usize])).collect();
+    let mut rim: Vec<usize> = segs.iter().map(|s| s[0]).collect();
+    rim.sort_unstable();
+    rim.dedup();
+    let gap = 0.15 * segs.iter().map(|s| len(sub(patch.pos[s[0]], patch.pos[s[1]]))).sum::<f64>() / segs.len().max(1) as f64;
+    let mut sys = System::new(n, &tris);
+    let cg = 60 + (n as f64).sqrt() as usize * 4;
+    // 每個被推的點：要去哪裡、多用力
+    let mut pull: std::collections::BTreeMap<usize, (V2, f64)> = std::collections::BTreeMap::new();
+    for _ in 0..40 {
+        if crossings(patch, &x, true)?.is_empty() {
+            let q = quality(&tris, &x);
+            return Some((x, q));
+        }
+        for &v in &rim {
+            let p = x[v];
+            let inside = patch.tris.iter().any(|t| {
+                if t.contains(&(v as u32)) {
+                    return false;
+                }
+                let [a, b, c] = t.map(|i| x[i as usize]);
+                if p[0] < a[0].min(b[0]).min(c[0]) || p[0] > a[0].max(b[0]).max(c[0]) || p[1] < a[1].min(b[1]).min(c[1]) || p[1] > a[1].max(b[1]).max(c[1]) {
+                    return false;
+                }
+                let o = |p: V2, q: V2, r: V2| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+                o(a, b, p) >= 0.0 && o(b, c, p) >= 0.0 && o(c, a, p) >= 0.0
+            });
+            if !inside {
+                // 已經推出來的留在原地，不然會彈回去
+                if let Some(t) = pull.get_mut(&v) {
+                    t.0 = p;
+                }
+                continue;
+            }
+            let mut best = (f64::INFINITY, p);
+            for s in segs.iter().filter(|s| !s.contains(&v)) {
+                let (a, b) = (x[s[0]], x[s[1]]);
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let k = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-300)).clamp(0.0, 1.0);
+                let q = [a[0] + k * d[0], a[1] + k * d[1]];
+                let far = (q[0] - p[0]).hypot(q[1] - p[1]);
+                if far < best.0 {
+                    best = (far, q);
+                }
+            }
+            if !best.0.is_finite() {
+                continue;
+            }
+            // 兩邊各讓一半，再多留一點縫
+            let k = 0.5 + gap / best.0.max(1e-3 * gap);
+            let to = [0, 1].map(|i| p[i] + k.min(1e3) * (best.1[i] - p[i]));
+            let w = pull.get(&v).map_or(4.0, |t| (1.4 * t.1).min(1e3));
+            pull.insert(v, (to, w));
+        }
+        let cost = |x: &[V2]| whole * energy(&tris, x) + 0.5 * pull.iter().map(|(&v, (t, w))| w * ((x[v][0] - t[0]).powi(2) + (x[v][1] - t[1]).powi(2))).sum::<f64>();
+        let mut e = cost(&x);
+        for _ in 0..5 {
+            sys.fill(&tris, &x, false, &[]);
+            for (&v, (t, w)) in &pull {
+                let d = sys.diag[v];
+                sys.val[d][0] += w;
+                sys.val[d][2] += w;
+                sys.rhs[v][0] += w * t[0];
+                sys.rhs[v][1] += w * t[1];
+            }
+            let mut y = x.clone();
+            sys.solve(&mut y, cg, 1e-2);
+            let dir: Vec<V2> = y.iter().zip(&x).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
+            let mut step = (0.9 * max_step(&tris, &x, &dir)).min(1.0);
+            let mut moved = false;
+            for _ in 0..20 {
+                let t: Vec<V2> = x.iter().zip(&dir).map(|(a, b)| [a[0] + step * b[0], a[1] + step * b[1]]).collect();
+                let et = cost(&t);
+                if et < e {
+                    moved = e - et > 1e-4 * e;
+                    x = t;
+                    e = et;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+    None
 }
 
 fn cross_segments(a: V2, b: V2, c: V2, d: V2) -> bool {

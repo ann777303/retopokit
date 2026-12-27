@@ -5,7 +5,7 @@
 //! 3. 把鋸齒狀的接縫拉直，盡量走在凹處、背面。
 //! 每一步都量過才算數，所以結果一定沒有翻面，每一塊自己也不會重疊。
 
-use crate::flatten::{flatten, flips, overlaps, tip, Effort, Patch, Quality, V2};
+use crate::flatten::{flatten, flatten_apart, flips, overlaps, tip, Effort, Patch, Quality, V2};
 use crate::geom::{cross, dot, len, sub, V3};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -77,6 +77,8 @@ pub(crate) struct Mesh {
     pub sharp: Vec<f64>,
     /// 美術師會不會在這裡下刀，0 是一半一半
     pub like: Vec<f64>,
+    /// 手、腳的面：寧可指尖小一點，也要整片攤開
+    pub keep: Vec<bool>,
     pub unit: f64,
 }
 
@@ -159,6 +161,7 @@ impl Mesh {
             seen: vec![0.0; nc],
             sharp: vec![0.0; nc],
             like: vec![-9.0; nc],
+            keep: vec![false; nf],
             unit: 0.0,
             p, off, v, face, next, prev, twin, normal, area, tris,
         };
@@ -296,8 +299,10 @@ impl<'a> Work<'a> {
         let all: Vec<u32> = faces.iter().flat_map(|&f| m.corners(f)).filter(|&c| m.twin[c] != NONE).map(|c| c as u32).collect();
         self.set_sewn(&all, true);
         let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
-        let goal = 1.0 + (self.limit(area) - 1.0) * 1.1;
-        let accept = 1.0 + (self.limit(area) - 1.0) * 1.5;
+        let keep = faces.iter().all(|&f| m.keep[f as usize]);
+        let limit = if keep { self.limit(area).max(1.16) } else { self.limit(area) };
+        let goal = 1.0 + (limit - 1.0) * 1.1;
+        let accept = 1.0 + (limit - 1.0) * 1.5;
         if self.loops_of(faces).is_empty() {
             // 封閉的形狀：從最低的地方往最遠的地方開一刀
             let verts: HashSet<u32> = faces.iter().flat_map(|&f| m.corners(f)).map(|c| m.v[c]).collect();
@@ -321,6 +326,12 @@ impl<'a> Work<'a> {
             }
             if round == 0 {
                 best = self.solve(faces, None, &self.effort(goal));
+                if keep && best.is_none() && self.loops_of(faces).len() == 1 {
+                    best = self.build(faces).and_then(|b| {
+                        let (x, q) = flatten_apart(&b.patch, &self.effort(goal))?;
+                        Some((b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect(), q))
+                    });
+                }
             }
             if best.as_ref().is_some_and(|b| b.1.mean <= goal) {
                 break;
@@ -351,7 +362,13 @@ impl<'a> Work<'a> {
                 path.retain(|&c| self.sewn[c as usize]);
                 self.set_sewn(&path, false);
                 let whole = self.pieces(faces).len() == 1;
-                let r = if whole { self.solve(faces, None, &self.effort(goal)) } else { None };
+                let mut r = if whole { self.solve(faces, None, &self.effort(goal)) } else { None };
+                if whole && keep && r.is_none() {
+                    r = self.build(faces).and_then(|b| {
+                        let (x, q) = flatten_apart(&b.patch, &self.effort(goal))?;
+                        Some((b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect(), q))
+                    });
+                }
                 self.set_sewn(&path, true);
                 if !whole {
                     continue;
@@ -2252,13 +2269,27 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
     }
     let groups: Vec<Vec<u32>> = all.iter().map(|q| q.0.clone()).collect();
     let limbs = if matches!(kind, Kind::Auto | Kind::Creature) && knob("LIMB", 1.0) > 0.0 { crate::parts::label(m, &groups, mirror) } else { vec![0; m.area.len()] };
+    let raw = limbs;
+    let (dressed, roles) = crate::parts::dress(m, &groups, &raw, mirror);
     for (g, edges, _) in all {
-        let count = g.iter().map(|&f| limbs[f as usize]).collect::<HashSet<u32>>().len();
+        let count = g.iter().map(|&f| raw[f as usize]).collect::<HashSet<u32>>().len();
         let body = kind == Kind::Creature || kind == Kind::Auto && count > 1 && !crate::panels::is_prop(m, &g, count);
+        let limbs = if body { &dressed } else { &raw };
+        let whole = |f: u32| body && roles[f as usize] != crate::parts::Role::Other;
+        if body {
+            hide(m, &g, limbs, &roles);
+            g.iter().for_each(|&f| m.keep[f as usize] = matches!(roles[f as usize], crate::parts::Role::Hand | crate::parts::Role::Foot));
+        }
         // 身體部位之間一定分開
         let score: Vec<f64> = edges.iter().map(|&c| {
             let (f, h) = (m.face[c as usize], m.face[m.twin[c as usize] as usize]);
-            m.like[c as usize] + if body && limbs[f as usize] != limbs[h as usize] { knob("LB", 1e6) } else { 0.0 }
+            if body && limbs[f as usize] != limbs[h as usize] {
+                m.like[c as usize] + knob("LB", 1e6)
+            } else if whole(f) && whole(h) {
+                -20.0 // 整條手腳、手背、腳底：能攤成一片就不切
+            } else {
+                m.like[c as usize]
+            }
         }).collect();
         let limit = match kind {
             Kind::Whole => f64::INFINITY,
@@ -2272,6 +2303,55 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
         }
     }
     out
+}
+
+/// 手腳的接縫藏在內側、後面和底下：越往外、越往前的邊切起來越貴。
+fn hide(m: &mut Mesh, faces: &[u32], part: &[u32], roles: &[crate::parts::Role]) {
+    let mut limb: HashMap<u32, (V3, V3, V3)> = HashMap::new(); // 重心、最低、最高
+    let mut area: HashMap<u32, f64> = HashMap::new();
+    let (mut mid, mut total) = (0.0, 0.0);
+    for &f in faces {
+        let a = m.area[f as usize];
+        let c = m.corners(f);
+        let k = 1.0 / c.len() as f64;
+        let o = c.map(|c| m.p[m.v[c] as usize]).fold([0.0; 3], |s, p| [0, 1, 2].map(|i| s[i] + k * p[i]));
+        mid += a * o[0];
+        total += a;
+        if roles[f as usize] != crate::parts::Role::Other {
+            let e = limb.entry(part[f as usize]).or_insert(([0.0; 3], [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+            *area.entry(part[f as usize]).or_default() += a;
+            (0..3).for_each(|i| {
+                e.0[i] += a * o[i];
+                e.1[i] = e.1[i].min(o[i]);
+                e.2[i] = e.2[i].max(o[i]);
+            });
+        }
+    }
+    mid /= total.max(1e-300);
+    for &f in faces.iter().filter(|&&f| !matches!(roles[f as usize], crate::parts::Role::Other | crate::parts::Role::Hand)) {
+        let l = part[f as usize];
+        let (c, lo, hi) = limb[&l];
+        let inward = (mid - c[0] / area[&l]).signum();
+        let upright = hi[1] - lo[1] > 1.2 * (hi[0] - lo[0]);
+        // 腳背從腳跟後面切開，腿藏在內側偏後，手臂藏在底下偏後
+        let best = if roles[f as usize] == crate::parts::Role::Foot { [0.15 * inward, 0.0, -1.0] } else if upright { [0.8 * inward, 0.0, -0.6] } else { [0.3 * inward, -0.75, -0.6] };
+        for c in m.corners(f) {
+            let n = m.normal[f as usize];
+            let show = 0.5 * (1.0 - dot(n, best) / len(best));
+            let k = 0.25 + 3.0 * show * show;
+            m.cost[c] = m.elen[c] * k;
+            m.seen[c] = m.elen[c] * 0.5 * k;
+        }
+    }
+    // 一條邊的兩側要算出一樣的代價
+    for c in faces.iter().flat_map(|&f| m.corners(f)).collect::<Vec<usize>>() {
+        let t = m.twin[c];
+        if t != NONE && (c as u32) < t {
+            let t = t as usize;
+            let (a, b) = (0.5 * (m.cost[c] + m.cost[t]), 0.5 * (m.seen[c] + m.seen[t]));
+            (m.cost[c], m.cost[t], m.seen[c], m.seen[t]) = (a, a, b, b);
+        }
+    }
 }
 
 /// 每一群相連的面。

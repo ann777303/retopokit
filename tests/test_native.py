@@ -334,6 +334,23 @@ class NativeTest(unittest.TestCase):
         for p, f in (lock, egg()):
             self.assertEqual(len(set(CORE.unwrap(p, [len(x) for x in f], [i for x in f for i in x], 1.12)[4])), 1)
 
+    def test_unwrap_legs_like_leggings(self):
+        """只有下半身、赤腳的人：左右腿各一片，腳背和腳底各一片，膝蓋不切。"""
+        with open(os.path.join(ROOT, "tests", "legs.json")) as f:
+            data = json.load(f)
+        pts, faces = [tuple(p) for p in data["points"]], data["faces"]
+        for split in (0.0, 0.5, 0.75):  # 滑桿拉到最「多切」時，腿可以再多切一刀
+            uv, chart, n, mean = self.unwrap(pts, faces, split)
+            self.assertClean(faces, uv)
+            self.assertEqual(n, 6)
+            self.assertLess(mean, 1.12)
+            low, high = min(p[1] for p in pts), max(p[1] for p in pts)
+            level = [(sum(pts[i][1] for i in f) / len(f) - low) / (high - low) for f in faces]
+            self.assertEqual(len(set(c for c, y in zip(chart, level) if y > 0.3)), 2)  # 腳踝以上只有左右兩片
+            down = [rk.v_cross(rk.v_sub(pts[b], pts[a]), rk.v_sub(pts[c], pts[a]))[1] for a, b, c in faces]
+            sole = set(c for c, y, d in zip(chart, level, down) if y < 0.01 and d < 0)
+            self.assertEqual(len(sole), 2)  # 腳底一腳一片
+
     def test_unwrap_props_by_panel(self):
         def groups(pts, faces, **k):
             uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12, **k)
