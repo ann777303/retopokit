@@ -6,7 +6,7 @@
 
 use crate::geom::{cross, dist2, len, sub};
 use crate::unwrap::{Flow, Mesh, Mirror, Near, NONE};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::f64::consts::PI;
 
 /// 從一塊面建出來的圖。頂點和面都用自己的編號。
@@ -96,9 +96,13 @@ impl<'a> Area<'a> {
     }
 
     fn walk(&self, from: usize, limit: f64) -> Vec<f64> {
+        self.walk_all(&[from], limit)
+    }
+
+    fn walk_all(&self, from: &[usize], limit: f64) -> Vec<f64> {
         let mut d = vec![f64::INFINITY; self.verts.len()];
-        d[from] = 0.0;
-        let mut heap = BinaryHeap::from([Near { d: 0.0, i: from }]);
+        from.iter().for_each(|&i| d[i] = 0.0);
+        let mut heap: BinaryHeap<Near> = from.iter().map(|&i| Near { d: 0.0, i }).collect();
         while let Some(Near { d: x, i }) = heap.pop() {
             if x > d[i] {
                 continue;
@@ -455,4 +459,608 @@ fn tidy(m: &Mesh, faces: &[u32], out: &mut [u32], small: f64) {
             }
         }
     }
+}
+
+/// 每個面在身體上是什麼。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// 頭、軀幹、尾巴……照原本的方法處理
+    Other,
+    /// 整條手臂或腿：只開一條縫，中間不橫切
+    Limb,
+    /// 手背、手心
+    Hand,
+    /// 腳背、腳底
+    Foot,
+}
+
+/// label 只管「哪裡像關節」，這裡整理成拿來上材質的部位：
+/// 手臂、腿整條一組（膝蓋、手肘不切），手分成手背和手心，腳分成腳背和腳底。
+/// 只有下半身的模型沒有軀幹可以留，照內搭褲的打版，把骨盆分給左右兩條腿。
+pub fn dress(m: &Mesh, groups: &[Vec<u32>], raw: &[u32], mirror: Option<&Mirror>) -> (Vec<u32>, Vec<Role>) {
+    let mut out = raw.to_vec();
+    let mut role = vec![Role::Other; raw.len()];
+    let mut next = raw.iter().copied().max().unwrap_or(0) + 1;
+    let ground = m.v.iter().map(|&v| m.p[v as usize][1]).fold(f64::INFINITY, f64::min);
+    let height = m.v.iter().map(|&v| m.p[v as usize][1]).fold(f64::NEG_INFINITY, f64::max) - ground;
+    for g in groups {
+        let whole: f64 = g.iter().map(|&f| m.area[f as usize]).sum();
+        // 部位之間怎麼接的
+        let mut size: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut touch: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+        for &f in g {
+            *size.entry(raw[f as usize]).or_default() += m.area[f as usize];
+            for c in m.corners(f).filter(|&c| m.twin[c] != NONE) {
+                let o = raw[m.face[m.twin[c] as usize] as usize];
+                if o != raw[f as usize] {
+                    *touch.entry(raw[f as usize]).or_default().entry(o).or_default() += m.elen[c];
+                }
+            }
+        }
+        if size.len() < 2 {
+            continue;
+        }
+        // 最先編號的是軀幹；萬一被併掉了，就用接最多部位的那個
+        let first = *size.keys().next().unwrap();
+        let root = if touch.get(&first).map_or(0, |t| t.len()) > 1 { first } else { *size.keys().max_by_key(|k| (touch.get(k).map_or(0, |t| t.len()), std::cmp::Reverse(**k))).unwrap() };
+        let mut up: BTreeMap<u32, u32> = BTreeMap::from([(root, root)]);
+        let mut order = vec![root];
+        let mut k = 0;
+        while k < order.len() {
+            let a = order[k];
+            for &b in touch.get(&a).into_iter().flat_map(|t| t.keys()) {
+                if !up.contains_key(&b) {
+                    up.insert(b, a);
+                    order.push(b);
+                }
+            }
+            k += 1;
+        }
+        let kids = |a: u32| -> Vec<u32> { order.iter().copied().filter(|&b| b != a && up[&b] == a).collect() };
+        // 從軀幹往外，一節接一節沒有分岔的就是同一條手腳（脖子接頭也是）
+        let mut limbs: Vec<Vec<u32>> = Vec::new();
+        for &a in &order {
+            if a == root || (up[&a] != root && kids(up[&a]).len() == 1) {
+                continue;
+            }
+            let mut chain = vec![a];
+            while let [b] = kids(*chain.last().unwrap())[..] {
+                chain.push(b);
+            }
+            if kids(*chain.last().unwrap()).is_empty() {
+                limbs.push(chain);
+            }
+        }
+        // 要處理的手腳：(面, 認出來的末端)
+        let stance = stance(m, g, ground, height);
+        let mut jobs: Vec<(Vec<u32>, HashSet<u32>)> = Vec::new();
+        if let Some(s) = stance.as_ref().filter(|s| s.legs_only) {
+            // 只有下半身：沒有軀幹可以留，骨盆分給左右兩條腿
+            let mut two = [s.legs[0].clone(), s.legs[1].clone()];
+            let have: HashSet<u32> = two.iter().flatten().copied().collect();
+            let x = |l: &[u32]| l.iter().map(|&f| m.area[f as usize] * middle(m, f)).sum::<f64>() / l.iter().map(|&f| m.area[f as usize]).sum::<f64>();
+            let left = x(&two[0]) < x(&two[1]);
+            let hips: Vec<u32> = g.iter().copied().filter(|f| !have.contains(f)).collect();
+            let half = halve(m, &hips, &two, s.x, left);
+            hips.iter().zip(half).for_each(|(&f, k)| two[k as usize].push(f));
+            jobs.extend(two.into_iter().map(|l| (l, HashSet::new())));
+        } else {
+            for chain in &limbs {
+                let last = *chain.last().unwrap();
+                let mut faces: Vec<u32> = g.iter().copied().filter(|&f| chain.contains(&raw[f as usize])).collect();
+                let size_of = |l: &[u32]| l.iter().map(|&f| m.area[f as usize]).sum::<f64>();
+                // 大腿被算到軀幹去的腿，把胯下以下的面收回來
+                for leg in stance.iter().flat_map(|s| &s.legs) {
+                    let have: HashSet<u32> = faces.iter().copied().collect();
+                    let miss: Vec<u32> = leg.iter().copied().filter(|f| !have.contains(f)).collect();
+                    let (part, all) = (size_of(&miss), size_of(leg));
+                    if part < 0.8 * all && part > 0.1 * all {
+                        faces.extend(miss);
+                    }
+                }
+                let area = size_of(&faces);
+                let end = if chain.len() > 1 && size[&last] < 0.33 * area { faces.iter().copied().filter(|&f| raw[f as usize] == last).collect() } else { HashSet::new() };
+                jobs.push((faces, end));
+            }
+        }
+        let mut done: HashSet<u32> = HashSet::new();
+        for (faces, near) in &jobs {
+            if faces.iter().any(|f| done.contains(f)) {
+                continue;
+            }
+            let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+            let Some(tube) = Tube::new(m, faces) else { continue };
+            // 手腳是細長的一條；頭、耳朵、角、尾巴不是，或是不用再分
+            let stands = tube.low < ground + 0.03 * height && tube.high - tube.low > 0.2 * height;
+            // 四隻腳的動物維持原本的切法；沒有手腕的（耳朵、鰭）也不當成手
+            if stands && stance.is_none() || !stands && (near.is_empty() || !tube.fingers(m)) || area < 0.02 * whole {
+                continue;
+            }
+            let mut end = if stands { tube.foot(m).unwrap_or_default() } else { HashSet::new() };
+            if end.is_empty() {
+                end = near.clone();
+            }
+            let sides = if end.is_empty() { None } else { split_sides(m, &end, stands) };
+            // 左右對稱的兩條用同一種切法
+            let twin: Option<Vec<u32>> = mirror.and_then(|s| {
+                let own: HashSet<u32> = faces.iter().copied().collect();
+                let t: Vec<u32> = faces.iter().map(|&f| s.face[f as usize]).collect();
+                t.iter().all(|t| *t != NONE && !own.contains(t)).then_some(t)
+            });
+            for list in [Some(faces), twin.as_ref()].into_iter().flatten() {
+                for (&f, &src) in list.iter().zip(faces) {
+                    done.insert(f);
+                    let part = match (&sides, end.contains(&src)) {
+                        (Some(s), true) => 1 + s.contains(&src) as u32,
+                        (None, true) => 1,
+                        _ => 0,
+                    };
+                    out[f as usize] = next + part;
+                    role[f as usize] = if part == 0 { Role::Limb } else if sides.is_none() { Role::Other } else if stands { Role::Foot } else { Role::Hand };
+                }
+                next += 3;
+            }
+        }
+    }
+    (out, role)
+}
+
+/// 把骨盆沿著中線分給兩條腿，盡量走直線。回傳每個面是不是屬於第二條腿。
+fn halve(m: &Mesh, hips: &[u32], legs: &[Vec<u32>; 2], x: f64, left: bool) -> Vec<bool> {
+    let index: HashMap<u32, usize> = hips.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let owner: HashMap<u32, usize> = legs.iter().enumerate().flat_map(|(k, l)| l.iter().map(move |&f| (f, k))).collect();
+    let n = hips.len();
+    let area: f64 = hips.iter().map(|&f| m.area[f as usize]).sum();
+    let band = 0.04 * area.sqrt();
+    let mut flow = Flow::new(n + 2);
+    for (i, &f) in hips.iter().enumerate() {
+        let d = middle(m, f) - x;
+        let pull = m.area[f as usize] * d.abs() / band / band + 1e-9;
+        if (d < 0.0) == left {
+            flow.link(n, i, pull, 0.0);
+        } else {
+            flow.link(i, n + 1, pull, 0.0);
+        }
+        for c in m.corners(f).filter(|&c| m.twin[c] != NONE) {
+            let g = m.face[m.twin[c] as usize];
+            match (index.get(&g), owner.get(&g)) {
+                (Some(&j), _) if (c as u32) < m.twin[c] => flow.link(i, j, m.elen[c], m.elen[c]),
+                (None, Some(0)) => flow.link(n, i, m.elen[c], 0.0),
+                (None, Some(_)) => flow.link(i, n + 1, m.elen[c], 0.0),
+                _ => {}
+            }
+        }
+    }
+    flow.cut(n, n + 1)[..n].iter().map(|s| !s).collect()
+}
+
+/// 兩隻腳站著的樣子。
+struct Stance {
+    /// 胯下以下，左右各一條
+    legs: [Vec<u32>; 2],
+    /// 胯下的左右位置
+    x: f64,
+    /// 胯下以上只有骨盆，沒有上半身
+    legs_only: bool,
+}
+
+/// 從地面往上看，兩條腿在哪裡接起來。四隻腳的動物、裙子、穿著靴子的單腳都是 None。
+fn stance(m: &Mesh, g: &[u32], ground: f64, height: f64) -> Option<Stance> {
+    let whole: f64 = g.iter().map(|&f| m.area[f as usize]).sum();
+    let ys = |f: u32| m.corners(f).map(|c| m.p[m.v[c] as usize][1]);
+    let mut order: Vec<(f64, u32)> = g.iter().map(|&f| (ys(f).fold(f64::NEG_INFINITY, f64::max), f)).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let index: HashMap<u32, usize> = order.iter().enumerate().map(|(i, q)| (q.1, i)).collect();
+    let mut up: Vec<usize> = (0..order.len()).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    let mut area: Vec<f64> = order.iter().map(|q| m.area[q.1 as usize]).collect();
+    let mut stands: Vec<bool> = order.iter().map(|q| ys(q.1).fold(f64::INFINITY, f64::min) < ground + 0.03 * height).collect();
+    let mut found: Option<Stance> = None;
+    for i in 0..order.len() {
+        let f = order[i].1;
+        for c in m.corners(f).filter(|&c| m.twin[c] != NONE) {
+            let Some(&j) = index.get(&m.face[m.twin[c] as usize]) else { continue };
+            if j > i {
+                continue;
+            }
+            let (a, b) = (root(&mut up, i), root(&mut up, j));
+            if a == b {
+                continue;
+            }
+            if stands[a] && stands[b] && area[a].min(area[b]) > 0.05 * whole {
+                if found.is_some() {
+                    return None; // 不只兩條腿
+                }
+                let mut legs = [Vec::new(), Vec::new()];
+                for k in 0..i {
+                    let r = root(&mut up, k);
+                    if r == a || r == b {
+                        legs[(r == b) as usize].push(order[k].1);
+                    }
+                }
+                let below = area[a] + area[b];
+                let (top, fork) = (order.last().unwrap().0, order[i].0);
+                let alike = area[a].min(area[b]) > 0.4 * area[a].max(area[b]);
+                found = alike.then(|| Stance { legs, x: 0.5 * (m.p[m.v[c] as usize][0] + m.p[m.v[m.next[c] as usize] as usize][0]), legs_only: top - fork < 0.7 * (fork - ground) && below > 0.45 * whole });
+                found.as_ref()?;
+            }
+            up[b] = a;
+            area[a] += area[b];
+            stands[a] |= stands[b];
+        }
+    }
+    // 膝蓋的高度剛好只有兩條腿才算；牛、馬有四條
+    let fork = found.as_ref()?.legs.iter().flatten().map(|&f| ys(f).fold(f64::NEG_INFINITY, f64::max)).fold(ground, f64::max);
+    let low: HashSet<u32> = g.iter().copied().filter(|&f| ys(f).fold(f64::NEG_INFINITY, f64::max) < ground + 0.5 * (fork - ground)).collect();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut count = 0;
+    for &s in g.iter().filter(|f| low.contains(f)) {
+        if !seen.insert(s) {
+            continue;
+        }
+        let mut part = vec![s];
+        let mut k = 0;
+        while k < part.len() {
+            for c in m.corners(part[k]).filter(|&c| m.twin[c] != NONE) {
+                let f = m.face[m.twin[c] as usize];
+                if low.contains(&f) && seen.insert(f) {
+                    part.push(f);
+                }
+            }
+            k += 1;
+        }
+        let size: f64 = part.iter().map(|&f| m.area[f as usize]).sum();
+        count += (size > 0.005 * whole && part.iter().any(|&f| ys(f).any(|y| y < ground + 0.05 * height))) as usize;
+    }
+    if count == 2 { found } else { None }
+}
+
+fn middle(m: &Mesh, f: u32) -> f64 {
+    m.corners(f).map(|c| m.p[m.v[c] as usize][0]).sum::<f64>() / m.corners(f).len() as f64
+}
+
+/// 一條手腳。
+struct Tube {
+    faces: Vec<u32>,
+    low: f64,
+    high: f64,
+}
+
+impl Tube {
+    fn new(m: &Mesh, faces: &[u32]) -> Option<Tube> {
+        let y = |&f: &u32| m.corners(f).map(|c| m.p[m.v[c] as usize][1]).collect::<Vec<f64>>();
+        let all: Vec<f64> = faces.iter().flat_map(y).collect();
+        (faces.len() > 30).then(|| Tube { faces: faces.to_vec(), low: all.iter().copied().fold(f64::INFINITY, f64::min), high: all.iter().copied().fold(f64::NEG_INFINITY, f64::max) })
+    }
+
+    /// 末端有沒有三根以上的手指（腳趾）。
+    fn fingers(&self, m: &Mesh) -> bool {
+        let a = Area::new(m, self.faces.clone());
+        a.tips().len() >= 4
+    }
+
+    /// 站在地上的腿，腳是哪些面：從地面往上，一圈的長度縮到差不多最細的地方就是腳踝。
+    fn foot(&self, m: &Mesh) -> Option<HashSet<u32>> {
+        const N: usize = 160;
+        let step = (self.high - self.low) / N as f64;
+        let mut ring = vec![0.0; N + 1];
+        for &f in &self.faces {
+            for t in &m.tris[f as usize] {
+                let mut q = t.map(|c| m.p[m.v[c as usize] as usize]);
+                q.sort_by(|a, b| a[1].total_cmp(&b[1]));
+                let [a, b, c] = q;
+                if c[1] - a[1] < 1e-12 {
+                    continue;
+                }
+                let mid = crate::geom::lerp(a, c, (b[1] - a[1]) / (c[1] - a[1]));
+                let widest = dist2(mid, b).sqrt();
+                for k in ((a[1] - self.low) / step).ceil() as usize..=(((c[1] - self.low) / step) as usize).min(N) {
+                    let y = self.low + k as f64 * step;
+                    let part = if y < b[1] { (y - a[1]) / (b[1] - a[1]) } else if c[1] > b[1] { (c[1] - y) / (c[1] - b[1]) } else { 1.0 };
+                    ring[k] += widest * part.clamp(0.0, 1.0);
+                }
+            }
+        }
+        // 腳踝不會高過腿的四成；太靠近地面的地方還在腳底
+        let (from, to) = ((0.02 * N as f64) as usize, (0.4 * N as f64) as usize);
+        let thin = (from..to).map(|k| ring[k]).fold(f64::INFINITY, f64::min);
+        let wide = (0..to).map(|k| ring[k]).fold(0.0, f64::max);
+        if !(thin > 0.0) || wide < 1.25 * thin {
+            return None;
+        }
+        let top = (from..to).max_by(|&a, &b| ring[a].total_cmp(&ring[b]).then(b.cmp(&a)))?;
+        // 最寬的在上面表示那是小腿肚，改從地面開始找
+        let start = if ring[from] > 1.15 * thin { from } else { top.min(to - 1) };
+        let k = (start..to).find(|&k| ring[k] < 1.12 * thin)?;
+        let at = self.low + (k as f64 + 1.0) * step;
+        let band = 0.35 * thin / PI;
+        // 貼著網格的一圈，盡量水平
+        let index: HashMap<u32, usize> = self.faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+        let n = self.faces.len();
+        let mut flow = Flow::new(n + 2);
+        let mut last = false;
+        for (i, &f) in self.faces.iter().enumerate() {
+            let y = m.corners(f).map(|c| m.p[m.v[c] as usize][1]).sum::<f64>() / m.corners(f).len() as f64;
+            let pull = 0.6 * m.area[f as usize] * (y - at).abs() / band / band;
+            if y < at - band {
+                flow.link(n, i, f64::INFINITY, 0.0);
+            } else if y > at + band {
+                flow.link(i, n + 1, f64::INFINITY, 0.0);
+                last = true;
+            } else if y < at {
+                flow.link(n, i, pull, 0.0);
+            } else {
+                flow.link(i, n + 1, pull, 0.0);
+            }
+            for c in m.corners(f) {
+                let t = m.twin[c];
+                if t != NONE && (c as u32) < t {
+                    if let Some(&j) = index.get(&m.face[t as usize]) {
+                        flow.link(i, j, m.elen[c], m.elen[c]);
+                    }
+                }
+            }
+        }
+        if !last {
+            return None;
+        }
+        let side = flow.cut(n, n + 1);
+        Some((0..n).filter(|&i| side[i]).map(|i| self.faces[i]).collect())
+    }
+}
+
+/// 把手分成手心和手背、腳分成腳底和腳背。回傳手心（腳底）那一面；分不開就是 None。
+fn split_sides(m: &Mesh, end: &HashSet<u32>, stands: bool) -> Option<HashSet<u32>> {
+    let mut faces: Vec<u32> = end.iter().copied().collect();
+    faces.sort_unstable();
+    let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+    // 腳看地面；手看哪個方向的面最多，那就是手心、手背朝的方向
+    let (axis, line) = if stands {
+        ([0.0, -1.0, 0.0], 0.45)
+    } else {
+        let mut s = [[0.0; 3]; 3];
+        for &f in &faces {
+            let n = m.normal[f as usize];
+            (0..3).for_each(|i| (0..3).for_each(|j| s[i][j] += m.area[f as usize] * n[i] * n[j]));
+        }
+        let mut v = [0.36, 0.8, 0.48];
+        for _ in 0..200 {
+            let w = [0, 1, 2].map(|i| s[i][0] * v[0] + s[i][1] * v[1] + s[i][2] * v[2]);
+            let l = len(w).max(1e-300);
+            v = w.map(|k| k / l);
+        }
+        // 手心朝下、朝後
+        let down = -v[1] - 0.5 * v[2];
+        (if down < 0.0 { v.map(|k| -k) } else { v }, 0.0)
+    };
+    let dot = |f: u32| crate::geom::dot(m.normal[f as usize], axis);
+    if stands && faces.iter().filter(|&&f| dot(f) > 0.8).map(|&f| m.area[f as usize]).sum::<f64>() < 0.12 * area {
+        return None; // 圓圓的腳掌（動物），沒有平的腳底
+    }
+    let index: HashMap<u32, usize> = faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let n = faces.len();
+    let front = if stands { toward_toes(m, &faces) } else { vec![1.0; n] };
+    let mut flow = Flow::new(n + 2);
+    for (i, &f) in faces.iter().enumerate() {
+        // 腳跟、腳側的線壓低一點，才不會從旁邊看到；腳趾切在正側面，上下各半才攤得平
+        let toe = ((front[i] - 0.6) / 0.15).clamp(0.0, 1.0);
+        let line = if stands { 0.35 - 0.33 * toe } else { line };
+        // 比這個窄的凹凸就不跟著彎
+        let wide = (0.045 - 0.025 * toe) * area.sqrt();
+        let k = m.area[f as usize] / wide * (dot(f) - line);
+        if k > 0.0 {
+            flow.link(n, i, k, 0.0);
+        } else {
+            flow.link(i, n + 1, -k, 0.0);
+        }
+        for c in m.corners(f) {
+            let t = m.twin[c];
+            if t != NONE && (c as u32) < t {
+                if let Some(&j) = index.get(&m.face[t as usize]) {
+                    let w = m.elen[c] * (1.0 - 0.5 * m.sharp[c]);
+                    flow.link(i, j, w, w);
+                }
+            }
+        }
+    }
+    let side = flow.cut(n, n + 1);
+    let inside: HashSet<u32> = (0..n).filter(|&i| side[i]).map(|i| faces[i]).collect();
+    // 兩邊都只留最大的一塊，零星的翻到另一邊
+    let keep = biggest(m, &inside);
+    let other: HashSet<u32> = faces.iter().copied().filter(|f| !keep.contains(f)).collect();
+    let back = biggest(m, &other);
+    let keep: HashSet<u32> = faces.into_iter().filter(|f| !back.contains(f)).collect();
+    let a: f64 = keep.iter().map(|&f| m.area[f as usize]).sum();
+    (a > 0.12 * area && a < 0.88 * area).then_some(keep)
+}
+
+/// 每個面在腳跟（0）到腳尖（1）之間的哪裡。
+fn toward_toes(m: &Mesh, faces: &[u32]) -> Vec<f64> {
+    let at: Vec<[f64; 2]> = faces.iter().map(|&f| {
+        let c = m.corners(f);
+        let k = 1.0 / c.len() as f64;
+        c.fold([0.0; 2], |s, c| { let p = m.p[m.v[c] as usize]; [s[0] + k * p[0], s[1] + k * p[2]] })
+    }).collect();
+    let w: Vec<f64> = faces.iter().map(|&f| m.area[f as usize]).collect();
+    let sum: f64 = w.iter().sum();
+    let mid = [0, 1].map(|i| at.iter().zip(&w).map(|(p, w)| p[i] * w).sum::<f64>() / sum);
+    let (mut a, mut b, mut d) = (0.0, 0.0, 0.0);
+    for (p, w) in at.iter().zip(&w) {
+        let q = [p[0] - mid[0], p[1] - mid[1]];
+        a += w * q[0] * q[0];
+        b += w * q[0] * q[1];
+        d += w * q[1] * q[1];
+    }
+    let t = 0.5 * (2.0 * b).atan2(a - d);
+    let mut dir = [t.cos(), t.sin()];
+    // 腳踝的開口在腳跟那一邊
+    let inside: HashSet<u32> = faces.iter().copied().collect();
+    let (mut hole, mut long) = ([0.0; 2], 0.0);
+    for (&f, p) in faces.iter().zip(&at) {
+        for c in m.corners(f).filter(|&c| m.twin[c] == NONE || !inside.contains(&m.face[m.twin[c] as usize])) {
+            long += m.elen[c];
+            (0..2).for_each(|i| hole[i] += m.elen[c] * (p[i] - mid[i]));
+        }
+    }
+    if long > 0.0 && hole[0] * dir[0] + hole[1] * dir[1] > 0.0 {
+        dir = [-dir[0], -dir[1]];
+    }
+    let x: Vec<f64> = at.iter().map(|p| p[0] * dir[0] + p[1] * dir[1]).collect();
+    let (lo, hi) = x.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |s, &x| (s.0.min(x), s.1.max(x)));
+    x.into_iter().map(|x| (x - lo) / (hi - lo).max(1e-12)).collect()
+}
+
+fn biggest(m: &Mesh, faces: &HashSet<u32>) -> HashSet<u32> {
+    let mut left: Vec<u32> = faces.iter().copied().collect();
+    left.sort_unstable();
+    let mut seen = HashSet::new();
+    let mut best = (0.0, HashSet::new());
+    for s in left {
+        if !seen.insert(s) {
+            continue;
+        }
+        let mut part = vec![s];
+        let mut k = 0;
+        while k < part.len() {
+            for c in m.corners(part[k]).filter(|&c| m.twin[c] != NONE) {
+                let g = m.face[m.twin[c] as usize];
+                if faces.contains(&g) && seen.insert(g) {
+                    part.push(g);
+                }
+            }
+            k += 1;
+        }
+        let a: f64 = part.iter().map(|&f| m.area[f as usize]).sum();
+        if a > best.0 {
+            best = (a, part.into_iter().collect());
+        }
+    }
+    best.1
+}
+
+/// 眉毛、睫毛、髮束這種細長條：一根沒有分岔的管子，頭尾越來越細，不是柱子或箱子。
+/// 這種就算有稜角也不沿著稜線切，整條攤成一片。
+pub fn strand(m: &Mesh, g: &[u32]) -> bool {
+    if g.len() < 8 || g.len() > 4000 {
+        return false;
+    }
+    let a = Area::new(m, g.to_vec());
+    let far = |d: &[f64]| (0..d.len()).max_by(|&i, &j| d[i].total_cmp(&d[j]).then(j.cmp(&i))).unwrap();
+    let start = far(&a.walk(0, f64::INFINITY));
+    // 從端面的整個蓋子開始量，只從一個角量的話每一圈都會是斜的
+    let d = {
+        let d = a.walk(start, f64::INFINITY);
+        let long = d[far(&d)];
+        let at = |i: usize| a.corner[i].iter().map(|&v| d[v as usize]).sum::<f64>() / a.corner[i].len() as f64 / long;
+        let place = |v: usize| m.p[a.verts[v] as usize];
+        let tail = (0..d.len()).filter(|&v| d[v] > 0.25 * long && d[v] < 0.5 * long).collect::<Vec<_>>();
+        let head = (0..d.len()).filter(|&v| d[v] < 0.12 * long).collect::<Vec<_>>();
+        let mean = |l: &[usize]| [0, 1, 2].map(|k| l.iter().map(|&v| place(v)[k]).sum::<f64>() / l.len().max(1) as f64);
+        let out = sub(mean(&head), mean(&tail));
+        let l = len(out).max(1e-300);
+        let lid: HashSet<usize> = (0..g.len()).filter(|&i| at(i) < 0.25 && crate::geom::dot(m.normal[g[i] as usize], out) > 0.8 * l)
+            .flat_map(|i| a.corner[i].iter().map(|&v| v as usize)).collect();
+        if tail.is_empty() || lid.is_empty() { d } else { let mut lid: Vec<usize> = lid.into_iter().collect(); lid.sort_unstable(); a.walk_all(&lid, f64::INFINITY) }
+    };
+    let long = d[far(&d)];
+    if !long.is_finite() || long <= 0.0 {
+        return false;
+    }
+    let girth = a.total / long; // 平均一圈多長
+    if long < 1.5 * girth {
+        return false;
+    }
+    let value: Vec<f64> = a.corner.iter().map(|l| l.iter().map(|&v| d[v as usize]).sum::<f64>() / l.len() as f64 / long).collect();
+    // 有分岔的話，從某個距離切開會變成好幾塊
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); g.len()];
+    for p in &a.pairs {
+        near[p.0].push(p.1);
+        near[p.1].push(p.0);
+    }
+    let whole = |keep: &dyn Fn(usize) -> bool| {
+        let Some(s) = (0..g.len()).find(|&i| keep(i)) else { return true };
+        let mut seen = vec![false; g.len()];
+        seen[s] = true;
+        let mut todo = vec![s];
+        while let Some(i) = todo.pop() {
+            for &j in &near[i] {
+                if keep(j) && !seen[j] {
+                    seen[j] = true;
+                    todo.push(j);
+                }
+            }
+        }
+        (0..g.len()).filter(|&i| keep(i) && !seen[i]).map(|i| a.size[i]).sum::<f64>() < 0.02 * a.total
+    };
+    if !(1..8).all(|k| { let t = k as f64 / 8.0; whole(&|i| value[i] <= t) && whole(&|i| value[i] > t) }) {
+        return false;
+    }
+    // 兩頭：平平的蓋子（柱子、箱子）或開口有多大
+    let center = |lo: f64, hi: f64| {
+        let (mut c, mut w) = ([0.0; 3], 0.0);
+        for i in (0..g.len()).filter(|&i| value[i] >= lo && value[i] <= hi) {
+            let l = &a.corner[i];
+            for &v in l {
+                let p = m.p[a.verts[v as usize] as usize];
+                (0..3).for_each(|k| c[k] += a.size[i] / l.len() as f64 * p[k]);
+            }
+            w += a.size[i];
+        }
+        (w > 0.0).then(|| c.map(|k| k / w))
+    };
+    // 中段最粗的一圈有多長
+    const N: usize = 40;
+    let mut ring = vec![0.0; N + 1];
+    let local: HashMap<u32, usize> = a.verts.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    for &f in g {
+        for t in &m.tris[f as usize] {
+            let mut q = t.map(|c| { let v = m.v[c as usize]; (d[local[&v]] / long * N as f64, m.p[v as usize]) });
+            q.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let [x, y, z] = q;
+            if z.0 - x.0 <= 1e-9 {
+                continue;
+            }
+            let widest = dist2(crate::geom::lerp(x.1, z.1, (y.0 - x.0) / (z.0 - x.0)), y.1).sqrt();
+            for k in x.0.ceil() as usize..=(z.0 as usize).min(N) {
+                let h = k as f64;
+                let part = if h < y.0 { (h - x.0) / (y.0 - x.0) } else if z.0 > y.0 { (z.0 - h) / (z.0 - y.0) } else { 1.0 };
+                ring[k] += widest * part.clamp(0.0, 1.0);
+            }
+        }
+    }
+    let thick = (N / 6..=N - N / 6).map(|k| (ring[k - 1] + ring[k] + ring[k + 1]) / 3.0).fold(girth, f64::max);
+    // 彎的才像眉毛、髮束；直的（刀、木樁）要兩頭都很細才算
+    let spine: Vec<[f64; 3]> = (0..6).filter_map(|k| center(k as f64 / 6.0, (k + 1) as f64 / 6.0)).collect();
+    let bent = {
+        let (p, q) = (spine[0], spine[spine.len() - 1]);
+        let line = sub(q, p);
+        let l = len(line).max(1e-300);
+        spine.iter().map(|&c| len(cross(sub(c, p), line)) / l).fold(0.0, f64::max) > 0.035 * long
+    };
+    let limit = if bent { 0.82 } else { 0.55 } * thick;
+    let mut open = 0;
+    for (lo, hi, tail) in [(0.0, 0.2, (0.2, 0.45)), (0.8, 1.0, (0.55, 0.8))] {
+        let (Some(p), Some(q)) = (center(lo, hi), center(tail.0, tail.1)) else { return false };
+        let out = sub(p, q);
+        let l = len(out).max(1e-300);
+        let flat = |i: usize| value[i] >= lo && value[i] <= hi && crate::geom::dot(m.normal[g[i] as usize], out) > 0.8 * l;
+        let mut rim = a.pairs.iter().filter(|p| flat(p.0) != flat(p.1)).map(|p| p.2).sum::<f64>();
+        let hole: f64 = (0..g.len()).filter(|&i| value[i] >= lo && value[i] <= hi).flat_map(|i| m.corners(g[i])).filter(|&c| m.twin[c] == NONE).map(|c| m.elen[c]).sum();
+        if hole > 0.0 {
+            open += 1;
+            rim = 0.0;
+        }
+        if rim > limit {
+            return false;
+        }
+    }
+    // 開口只能在根部那一頭；兩頭都開的是水管
+    let inside: f64 = (0..g.len()).filter(|&i| value[i] > 0.2 && value[i] < 0.8).flat_map(|i| m.corners(g[i])).filter(|&c| m.twin[c] == NONE).map(|c| m.elen[c]).sum();
+    open < 2 && inside <= 0.0
 }

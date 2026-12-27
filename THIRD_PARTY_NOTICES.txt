@@ -101,3 +101,7 @@ on Poly Haven (CC0) and Sketchfab (CC BY 4.0, via the Objaverse dataset).
 No model, texture or UV layout is included in this repository. Every model,
 author, licence and link is listed in tools/uv_seams/sources.csv.
 CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
+=== MakeHuman base mesh (tests/legs.json) ===
+CC0 1.0. Simplified lower body, used only for automated tests.
+https://github.com/makehumancommunity/makehuman

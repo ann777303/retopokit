@@ -1,24 +1,24 @@
 {
-  "version": "0.10.1",
+  "version": "0.10.4",
   "notes": "一鍵拆 UV 不會再切太碎，也不會卡好幾分鐘：每一塊先試著整塊攤開，不行才從最像切線的地方分開。螺絲的螺紋、彎管和提把保持一整條，鏤空的網子和鈑金分成正反兩面。幾萬個面的模型大多一分鐘內算完（需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
-    "core": 2,
-    "source": "b08f03cbf410e5ce762551eafda7e0d04c1bd7411227847764ee59c71f4c656c",
+    "core": 5,
+    "source": "f17c293b9d504b004dd5561efde8f3174c373549fe4a06a2eb4eb5bf892d7fdd",
     "files": {
       "linux64": {
-        "path": "native/bin/retopokit_core_v2_linux64.so",
-        "sha256": "4ae3c517e0ab7c99c898a8b8b0fd2f567fb5319f547dc2e5165d2a21153251ed",
-        "size": 1233256
+        "path": "native/bin/retopokit_core_v5_linux64.so",
+        "sha256": "45f802ff3d2911d4402aac134a95dc8000b1ab9a402bf225a8a3e75e32fbc1c0",
+        "size": 1410776
       },
       "macos": {
-        "path": "native/bin/retopokit_core_v2_macos.dylib",
-        "sha256": "1a60395b510a352e6cd9f004c4a71455227f6f5d9c3fdb6519e32fac35bae867",
-        "size": 2223248
+        "path": "native/bin/retopokit_core_v5_macos.dylib",
+        "sha256": "51b41965a4f9237e358d9ddbe1030479cf510fc4d5a7ad715554f97970d2f438",
+        "size": 2518528
       },
       "win64": {
-        "path": "native/bin/retopokit_core_v2_win64.dll",
-        "sha256": "12fef84bb91455914d1198b3964423e19857b61b7228cf73760f327683f937e7",
-        "size": 1334272
+        "path": "native/bin/retopokit_core_v5_win64.dll",
+        "sha256": "840464824ce787fa795f448972e8de59400f1582643ed134ff6c72eeec859da9",
+        "size": 1553408
       }
     }
   }

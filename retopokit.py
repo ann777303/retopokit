@@ -41,7 +41,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.10.1"
+__version__ = "0.10.4"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -84,6 +84,7 @@ SETTINGS = {
     "uv_symmetric": True,   # 一鍵拆 UV 時左右一起切
     "uv_kind": 1,           # 一鍵拆 UV 怎麼分組（UV_KINDS）
     "uv_equal": False,      # 方正化時每格一樣大（不管 3D 的比例）
+    "uv_together": True,    # 選了好幾個物件時排進同一張 UV（共用一張貼圖）
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
     "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
     "ref_distance": 0.0,    # 三視圖：參考圖離中心多遠（0 = 自動）
@@ -115,7 +116,7 @@ except Exception:
 # 重的運算有兩份：native/ 裡的 Rust 版，和這個檔案裡的 Python 版，結果一樣。
 # 找得到元件就用 Rust；沒有元件、載入失敗或執行出錯，都自動改用 Python。
 # 原始碼在 GitHub 的 native 資料夾，用 ctypes 載入，所以各版本的 Maya 共用同一個檔案。
-NATIVE_CORE = 3  # 要和 native/Cargo.toml 的主版號一樣
+NATIVE_CORE = 6  # 要和 native/Cargo.toml 的主版號一樣
 
 
 def native_platform():
@@ -3185,7 +3186,7 @@ def _uv_chunk(name, func):
 
 
 def _run_u3d(cmd, obj, **flags):
-    """先用 Python 呼叫，失敗再用 MEL（不同 Maya 版本的旗標寫法略有差異）。"""
+    """先用 Python 呼叫，失敗再用 MEL（不同 Maya 版本的旗標寫法略有差異）。obj 可以是一個物件或一串。"""
     try:
         return getattr(cmds, cmd)(obj, **flags)
     except Exception:
@@ -3195,7 +3196,8 @@ def _run_u3d(cmd, obj, **flags):
                 parts.append("-%s %s" % (k, " ".join(str(x) for x in v)))
             else:
                 parts.append("-%s %s" % (k, v))
-        return mel.eval('%s %s "%s";' % (cmd, " ".join(parts), obj))
+        names = " ".join('"%s"' % o for o in (obj if isinstance(obj, (list, tuple)) else [obj]))
+        return mel.eval('%s %s %s;' % (cmd, " ".join(parts), names))
 
 
 def _project(obj):
@@ -3330,10 +3332,142 @@ def _unfold(obj):
     _run_u3d("u3dUnfold", obj, ite=1, p=0, bi=1, tf=1, ms=int(SETTINGS["uv_res"]), rs=2)
 
 
-def _layout(obj):
+def _layout(obj, prescale=1):
+    """排進 0～1。obj 可以是一個物件或一串；prescale 1 = 先照 3D 面積縮放，0 = 維持現在的大小比例。"""
     res = int(SETTINGS["uv_res"])
     pad = float(SETTINGS["uv_pad_px"]) / float(res)
-    _run_u3d("u3dLayout", obj, res=max(256, res // 4), scl=1, spc=pad, mar=pad * 0.5, box=(0, 1, 0, 1))
+    _run_u3d("u3dLayout", obj, res=max(256, res // 4), scl=prescale, spc=pad, mar=pad * 0.5, box=(0, 1, 0, 1))
+
+
+def uv_shared(polys, size=256):
+    """好幾個物件的 UV 有沒有疊在一起。polys：每個物件的 [[(u, v), ...], ...]。
+    回傳重疊的比例（畫在 size x size 的格子上，被兩個以上物件蓋到的格子 ÷ 有蓋到的格子）。"""
+    owner, shared = {}, set()
+    for k, faces in enumerate(polys):
+        for f in faces:
+            vs = [p[1] * size for p in f]
+            for y in range(int(math.ceil(min(vs) - 0.5)), int(math.floor(max(vs) - 0.5)) + 1):
+                xs = []
+                for (u0, v0), (u1, v1) in zip(f, f[1:] + f[:1]):
+                    a, b = v0 * size - y - 0.5, v1 * size - y - 0.5
+                    if (a < 0) != (b < 0):
+                        xs.append((u0 + (u1 - u0) * a / (a - b)) * size)
+                xs.sort()
+                for x0, x1 in zip(xs[::2], xs[1::2]):
+                    for x in range(int(math.ceil(x0 - 0.5)), int(math.ceil(x1 - 0.5))):
+                        if owner.setdefault((x, y), k) != k:
+                            shared.add((x, y))
+    return len(shared) / float(max(1, len(owner)))
+
+
+def pack_boxes(sizes, gap):
+    """把一堆長方形排進 1 x 1。sizes：[(寬, 高), ...]，彼此的大小比例不變；gap 是排好後的間距。
+    回傳 (縮放, [(左, 下), ...])。高的先放，一層一層往上疊。"""
+    order = sorted(range(len(sizes)), key=lambda i: (-sizes[i][1], -sizes[i][0], i))
+    area = sum(w * h for w, h in sizes)
+    widest = max(w for w, _ in sizes)
+
+    def place(width):
+        x = y = row = used = 0.0
+        at, count, most, rows = [None] * len(sizes), 0, 0, 1
+        for i in order:
+            w, h = sizes[i]
+            if count and x + w > width * (1 + 1e-9):
+                y, x, row, count, rows = y + row, 0.0, 0.0, 0, rows + 1
+            at[i] = (x, y, count, rows - 1)  # 前面有幾個、下面有幾層，間距最後再加
+            x, row, count = x + w, max(row, h), count + 1
+            used, most = max(used, x), max(most, count)
+        scale = min((1.0 - gap * (most + 1)) / used, (1.0 - gap * (rows + 1)) / (y + row))
+        return scale, [(a[0] * scale + gap * (a[2] + 1), a[1] * scale + gap * (a[3] + 1)) for a in at]
+    return max((place(max(widest, math.sqrt(area) * (0.7 + 0.05 * k))) for k in range(30)), key=lambda p: p[0])
+
+
+def _uv_map(obj):
+    """(每個面的 UV 多邊形, 每單位面積的 UV 有多大)。面積用世界座標算，縮放過的物件才會準。"""
+    fn = om.MFnMesh(_dag(_mesh_shape(obj)))
+    us, vs = fn.getUVs()
+    counts, ids = fn.getAssignedUVs()
+    pts = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+    polys, flat, solid, k = [], 0.0, 0.0, 0
+    for f, c in enumerate(counts):
+        if c < 3:
+            k += c
+            continue
+        q = [(us[i], vs[i]) for i in ids[k:k + c]]
+        k += c
+        polys.append(q)
+        flat += 0.5 * abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(q, q[1:] + q[:1])))
+        p = [pts[v] for v in fn.getPolygonVertices(f)]
+        n = (0.0, 0.0, 0.0)
+        for i in range(1, len(p) - 1):
+            n = v_add(n, v_cross(v_sub(p[i], p[0]), v_sub(p[i + 1], p[0])))
+        solid += 0.5 * v_len(n)
+    return polys, flat / max(solid, 1e-12)
+
+
+def _move_uvs(obj, scale, du, dv):
+    """整個物件的 UV 先以原點縮放再平移。"""
+    us, vs = om.MFnMesh(_dag(_mesh_shape(obj))).getUVs()
+    new = dict((i, (u * scale + du, v * scale + dv)) for i, (u, v) in enumerate(zip(us, vs)))
+    if not _set_uvs_batch(obj, new):
+        cmds.polyEditUV(obj + ".map[*]", pivotU=0, pivotV=0, scaleU=scale, scaleV=scale)
+        cmds.polyEditUV(obj + ".map[*]", relative=True, uValue=du, vValue=dv)
+
+
+def _layout_together(objs):
+    """好幾個物件排進同一張 UV：互不重疊，格子大小一致。先請 Maya 一起排，
+    排完自己檢查；疊到或大小不一致，就改成一個物件一個方框自己排。"""
+    objs = [o for o in objs if _has_uvs(o)]
+    if len(objs) < 2:
+        for o in objs:
+            _layout(o)
+        return
+
+    def fine():
+        maps = [_uv_map(o) for o in objs]
+        size = [m[1] for m in maps]
+        return max(size) < 1.15 * min(size) and uv_shared([m[0] for m in maps]) < 0.002
+
+    def even():
+        """先讓每個物件的 UV 和 3D 面積成一樣的比例。"""
+        size = [_uv_map(o)[1] for o in objs]
+        for o, d in zip(objs, size):
+            if d > 0:
+                _move_uvs(o, math.sqrt(min(size) / d) if min(size) > 0 else 1.0, 0.0, 0.0)
+    for prescale in (1, 0):
+        try:
+            if not prescale:
+                even()
+            _layout(list(objs), prescale)
+            if fine():
+                return
+        except Exception:
+            pass
+    for o in objs:
+        try:
+            _layout(o)
+        except Exception:  # 這個物件 Maya 排不了，用它現在的排法
+            pass
+    even()
+    boxes = []
+    for o in objs:
+        pts = [p for f in _uv_map(o)[0] for p in f]
+        lo = (min(p[0] for p in pts), min(p[1] for p in pts))
+        boxes.append((lo, (max(p[0] for p in pts) - lo[0], max(p[1] for p in pts) - lo[1])))
+    gap = float(SETTINGS["uv_pad_px"]) / float(SETTINGS["uv_res"])
+    scale, at = pack_boxes([b[1] for b in boxes], gap)
+    for o, (lo, _), (x, y) in zip(objs, boxes, at):
+        _move_uvs(o, scale, x - lo[0] * scale, y - lo[1] * scale)
+
+
+def _layout_all(objs):
+    """排版選取的物件。回傳是不是排進同一張。"""
+    if len(objs) > 1 and SETTINGS["uv_together"]:
+        _layout_together(objs)
+        return True
+    for o in objs:
+        _layout(o)
+    return False
 
 
 UV_KINDS = [(1, u"自動判斷（人物、動物或道具）"), (2, u"人物、動物：依部位"), (3, u"道具、機械：依板件和硬邊"), (0, u"不分組：盡量少切")]
@@ -3441,9 +3575,10 @@ def uv_layout(*_):
     res = int(SETTINGS["uv_res"])
 
     def go():
-        for o in objs:
-            _layout(o)
-        _info(u"已排進 0～1 範圍，島間距 %d px（以 %d 貼圖計）" % (SETTINGS["uv_pad_px"], res))
+        if _layout_all(objs):
+            _info(u"%d 個物件已排進同一張 UV，互不重疊，格子大小一致" % len(objs))
+        else:
+            _info(u"已排進 0～1 範圍，島間距 %d px（以 %d 貼圖計）" % (SETTINGS["uv_pad_px"], res))
     _uv_chunk("retopoKit_layout", go)
 
 
@@ -3455,6 +3590,7 @@ def uv_auto(*_):
     maya_ok = _ensure_unfold3d()
     if not maya_ok and not native_core():
         return
+    shared = maya_ok and len(objs) > 1 and SETTINGS["uv_together"]
 
     def go():
         done, old = [], []
@@ -3467,12 +3603,14 @@ def uv_auto(*_):
                 elif maya_ok:
                     old.append(_auto_seam(o))
                     _unfold(o)
-                if maya_ok:
+                if maya_ok and not shared:
                     try:
                         _layout(o)
                     except Exception:
                         if not r:  # 新拆法本來就排進 0～1 了，排不了更密也能用
                             raise
+            if shared:
+                _layout_together(objs)
         finally:
             cmds.waitCursor(state=False)
         if done or old:
@@ -3797,7 +3935,7 @@ def uv_box(*_):
         return
 
     def go():
-        count, skipped, packed = {}, {}, False
+        count, skipped, packed = {}, {}, []
         for o in objs:
             if not _has_uvs(o):
                 continue
@@ -3824,8 +3962,9 @@ def uv_box(*_):
                 continue
             _set_uvs(o, moved)
             if new_collisions(before, after) and _ensure_unfold3d():
-                _layout(o)
-                packed = True
+                packed.append(o)
+        if packed:
+            _layout_all(objs if len(objs) > 1 and SETTINGS["uv_together"] else packed)
         parts = [w % count[k] for k, w in BOX_WORDS if count.get(k)]
         if not parts:
             _warn(u"沒有可以方正化的 UV 島。沒選東西時只會處理四邊面的格子；要整其他形狀的島，先選它的 UV 或面")
@@ -5221,6 +5360,12 @@ if QtWidgets is not None:
             self.spin_pad.valueChanged.connect(lambda v: SETTINGS.__setitem__("uv_pad_px", v))
             lay.addWidget(_hrow(32, _action("layout", u"排版", u"自動旋轉、縮放、排列 UV 島", uv_layout)))
             lay.addWidget(_hrow(32, _label(u"貼圖大小"), self.cmb_res, 8, _label(u"間距"), self.spin_pad, "stretch"))
+            self.chk_together = QtWidgets.QCheckBox(u"多選時排進同一張（共用貼圖）")
+            self.chk_together.setToolTip(u"勾選：選到的物件排在同一張 UV，互不重疊，格子大小一致。\n"
+                                         u"不勾：每個物件各自占滿一張，用不同貼圖時才選這個")
+            self.chk_together.setChecked(SETTINGS["uv_together"])
+            self.chk_together.toggled.connect(lambda v: SETTINGS.__setitem__("uv_together", v))
+            lay.addWidget(_hrow(32, self.chk_together, "stretch"))
 
             lay.addSpacing(8)
             lay.addWidget(StepHeader(4, u"檢查", u"貼上棋盤格：格子大小一致、沒有拉長就是好的 UV"))
