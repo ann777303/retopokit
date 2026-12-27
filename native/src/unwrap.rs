@@ -484,12 +484,31 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        // 開口比面積小太多的（半個箱子、幾乎封閉的殼）一定攤不平。面很多時試一次要好幾秒，直接放棄
+        // 開口比面積小太多的（半個箱子、幾乎封閉的殼）一定攤不平。面很多時試一次要好幾秒，先算算看
         if faces.len() > 3000 {
-            let rims: Vec<f64> = self.loops_of(faces).iter().map(|l| self.length(l) / area.sqrt()).collect();
-            if rims.iter().filter(|&&l| l > knob("RING", 0.35)).count() < 2 && rims.iter().all(|&l| l < knob("RIM", 2.4)) {
-                self.set_sewn(&all, false);
-                return false;
+            let size = area.sqrt();
+            let mut loops = self.loops_of(faces);
+            let long = |w: &Self, l: &[Vec<u32>], k: f64| l.iter().filter(|l| w.length(l) > k * size).count();
+            if long(self, &loops, 0.35) < 2 && long(self, &loops, 2.4) == 0 {
+                // 只有很長的管子，從頭剪到尾就會變成一張紙
+                loops.retain(|l| self.length(l) > 0.1 * size);
+                let path = if loops.len() > 1 {
+                    self.shortest_cut(faces, &loops)
+                } else {
+                    let from: HashSet<u32> = loops.iter().flatten().map(|&h| m.v[h as usize]).collect();
+                    self.build(faces).and_then(|b| {
+                        let t = tip(&b.patch)?;
+                        let k = b.local.iter().position(|&l| l as usize == t)?;
+                        self.cut_to(faces, &from, m.v[b.corners[k] as usize])
+                    })
+                };
+                let path: Vec<u32> = path.unwrap_or_default().into_iter().filter(|&c| self.sewn[c as usize]).collect();
+                let deep = self.length(&path) > knob("DEEP", 0.85) * size;
+                self.set_sewn(&path, false);
+                if !deep || self.pieces(faces).len() > 1 {
+                    self.set_sewn(&all, false);
+                    return false;
+                }
             }
         }
         let mut best: Option<(Vec<(u32, V2)>, Quality)> = None;
@@ -555,16 +574,17 @@ impl<'a> Work<'a> {
                 let whole = self.pieces(faces).len() == 1;
                 let r = if !whole {
                     None
-                } else if let (Some(b), false) = (&best, hopeless) {
-                    // 只多了一刀，從剛剛的樣子繼續
-                    for &(c, u) in &b.0 {
-                        self.uv[c as usize] = u;
-                    }
-                    let old = self.uv.clone();
-                    let start = |c: u32| old[c as usize];
-                    self.solve(faces, Some(&start), &self.effort(goal))
                 } else {
-                    self.solve(faces, None, &self.effort(goal))
+                    // 只多了一刀，從剛剛的樣子繼續；圈圈剪開之後樣子完全不同，要重新攤
+                    let near = best.as_ref().filter(|_| !hopeless && loops.len() < 2).and_then(|b| {
+                        for &(c, u) in &b.0 {
+                            self.uv[c as usize] = u;
+                        }
+                        let old = self.uv.clone();
+                        let start = |c: u32| old[c as usize];
+                        self.solve(faces, Some(&start), &self.effort(goal))
+                    });
+                    near.or_else(|| self.solve(faces, None, &self.effort(goal)))
                 };
                 self.set_sewn(&path, true);
                 if !whole {
@@ -2587,7 +2607,10 @@ impl Job {
         let n = self.faces.len();
         let mut out = Vec::new();
         if n > 6000 || two_sides(&self.m, &self.all()).is_some() {
-            out.push(learned(&self.m, o, &self.mirror, end));
+            // 還可能要換另一種切法，先留時間給它
+            let now = Instant::now();
+            let part = if n > 20000 { end } else { now + end.saturating_duration_since(now).mul_f64(0.4) };
+            out.push(learned(&self.m, o, &self.mirror, part));
             if n > 20000 || out[0].alive().len() < 4 {
                 return out;
             }
