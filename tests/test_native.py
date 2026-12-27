@@ -353,23 +353,45 @@ class NativeTest(unittest.TestCase):
 
     def test_unwrap_eyebrow_in_one_piece(self):
         """眉毛：有稜角、彎彎的、一頭鈍一頭尖。整條一片，正面沒有接縫。"""
-        def brow(k, blunt):
-            pts, faces, n = [], [], 8
+        def brow(k, blunt, n=8, flat=0.45, bend=1.2, turn=0.0):
+            pts, faces = [], []
             for i in range(n):
                 t = i / float(n)
                 w = 0.55 * (blunt + (1 - blunt) * math.sin(min(t / 0.45, 1) * math.pi / 2) if t < 0.45 else 1 - ((t - 0.45) / 0.55) ** 1.6)
                 for j in range(k):
                     a = 2 * math.pi * (j + 0.5) / k
-                    pts.append((7 * (t - 0.5), 1.2 * (1 - (2 * t - 1) ** 2) + w * math.cos(a), 0.45 * w * math.sin(a) - 1.1 * t * t))
+                    pts.append((7 * (t - 0.5), bend * (1 - (2 * t - 1) ** 2) + w * math.cos(a), flat * w * math.sin(a) - 1.1 * t * t))
             pts.append((3.6, -0.1, -1.15))
             for i in range(n - 1):
                 for j in range(k):
                     faces.append([i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k, (i + 1) * k + j])
             faces += [[(n - 1) * k + j, (n - 1) * k + (j + 1) % k, len(pts) - 1] for j in range(k)] + [list(range(k))[::-1]]
-            return pts, faces
+            c, d = math.cos(turn), math.sin(turn)
+            return [(c * x - d * y, d * x + c * y, z) for x, y, z in pts], faces
 
-        for k, blunt in ((4, 0.45), (6, 0.45), (6, 0.65)):
-            pts, faces = brow(k, blunt)
+        def wedge(pts, faces, k):
+            """眉頭前後兩面夾成一條邊：第一圈捏成上、中、下三個點。"""
+            top, low = max(range(k), key=lambda i: pts[i][1]), min(range(k), key=lambda i: pts[i][1])
+            mid = rk.v_mean(pts[:k])
+            new = [pts[top], pts[low], (mid[0] - 0.2, mid[1], mid[2])] + pts[k:]
+            out = []
+            for f in faces:
+                g = []
+                for i in f:
+                    j = i - k + 3 if i >= k else 0 if i == top else 1 if i == low else 2
+                    if j not in g:
+                        g.append(j)
+                if len(g) > 2 and any(j > 2 for j in g):
+                    out.append(g)
+            return new, out
+
+        # 後三個是 v0.10.2 會把眉頭正面多切一刀的形狀
+        for pinch, k, shape in ((0, 4, (0.45,)), (0, 6, (0.45,)), (0, 6, (0.65,)), (1, 4, (0.6,)), (1, 6, (0.6,)),
+                                (1, 6, (0.41, 8, 0.31, 0.9, -0.4)), (1, 7, (0.41, 8, 0.65, 0.8, -0.3)),
+                                (1, 8, (0.61, 8, 0.6, 0.8, -0.2))):
+            pts, faces = brow(k, *shape)
+            if pinch:
+                pts, faces = wedge(pts, faces, k)
             uv, chart, n, mean = self.unwrap(pts, faces)
             self.assertEqual(n, 1)
             self.assertLess(mean, 1.18)
@@ -384,7 +406,7 @@ class NativeTest(unittest.TestCase):
             sign = 1 if sum(rk.v_dot(pts[f[0]], rk.v_cross(pts[f[1]], pts[f[2]])) for f in faces) > 0 else -1
             for two in edges.values():
                 if len(two) == 2 and two[0][2] != two[1][2]:  # 接縫不能兩側都是正面
-                    self.assertFalse(all(sign * s[1] > 0.5 for s in two))
+                    self.assertFalse(all(sign * s[1] > 0.4 for s in two))
 
     def test_unwrap_props_by_panel(self):
         def groups(pts, faces, **k):
@@ -599,6 +621,77 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual(rk.box_shell(pos, faces), expected)
         self.assertIsNone(rk.native_core())
         self.assertIn(u"測試", rk._NATIVE["error"])
+
+
+class LayoutTest(unittest.TestCase):
+    """好幾個物件排進同一張 UV。Maya 的指令用假的代替。"""
+
+    def test_pack_boxes(self):
+        rnd = random.Random(5)
+        for n in (1, 2, 3, 8, 40):
+            for _ in range(20):
+                sizes = [(rnd.uniform(0.02, 1), rnd.uniform(0.02, 1)) for _ in range(n)]
+                gap = 0.004
+                k, at = rk.pack_boxes(sizes, gap)
+                box = [(x, y, x + w * k, y + h * k) for (x, y), (w, h) in zip(at, sizes)]
+                for i, a in enumerate(box):
+                    self.assertTrue(min(a) >= gap - 1e-9 and max(a) <= 1 - gap + 1e-9)
+                    for b in box[:i]:
+                        self.assertTrue(a[2] + gap <= b[0] + 1e-9 or b[2] + gap <= a[0] + 1e-9
+                                        or a[3] + gap <= b[1] + 1e-9 or b[3] + gap <= a[1] + 1e-9)
+                if n >= 8:  # 一兩個細長條本來就填不滿
+                    self.assertGreater(sum(w * h for w, h in sizes) * k * k, 0.4)
+
+    def test_shared_uvs_are_found(self):
+        def square(x, y, s):
+            return [[(x, y), (x + s, y), (x + s, y + s), (x, y + s)]]
+        self.assertEqual(rk.uv_shared([square(0, 0, 0.5), square(0.5, 0, 0.5)]), 0)
+        self.assertAlmostEqual(rk.uv_shared([square(0, 0, 0.5), square(0.25, 0, 0.5)]), 1 / 3.0, places=2)
+        self.assertEqual(rk.uv_shared([square(0, 0, 1), square(0, 0, 1)]), 1)
+
+    def layout(self, maya):
+        """腿 100 平方單位、眉毛 1 平方單位。maya 決定假的 u3dLayout 怎麼排。"""
+        solid = {"leg": 100.0, "brow": 1.0}
+        shape = {"leg": [[(0, 0), (1, 0), (1, 1), (0, 1)]], "brow": [[(0, 0), (1, 0), (1, 0.25), (0, 0.25)]]}
+        uv = dict((k, [list(q) for q in v]) for k, v in shape.items())
+
+        def area(o):
+            return sum(0.5 * abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(q, q[1:] + q[:1]))) for q in uv[o])
+
+        def move(o, s, du, dv):
+            uv[o] = [[(u * s + du, v * s + dv) for u, v in q] for q in uv[o]]
+
+        def lay(o, prescale=1):
+            for x in (o if isinstance(o, list) else [o]):
+                maya(uv, shape, x, isinstance(o, list), move)
+        fake = {"_uv_map": lambda o: (uv[o], area(o) / solid[o]), "_move_uvs": move, "_layout": lay, "_has_uvs": lambda o: True}
+        real = dict((k, getattr(rk, k)) for k in fake)
+        try:
+            for k, v in fake.items():
+                setattr(rk, k, v)
+            rk._layout_together(["leg", "brow"])
+        finally:
+            for k, v in real.items():
+                setattr(rk, k, v)
+        self.assertEqual(rk.uv_shared(list(uv.values())), 0)
+        size = [area(o) / solid[o] for o in uv]
+        self.assertLess(max(size) / min(size), 1.15)
+        self.assertTrue(all(-1e-9 <= c <= 1 + 1e-9 for v in uv.values() for q in v for p in q for c in p))
+        return uv
+
+    def test_layout_together(self):
+        def good(uv, shape, o, together, move):
+            uv[o] = [list(q) for q in shape[o]]
+            move(o, 0.8 if o == "leg" else 0.16, 0.0 if o == "leg" else 0.82, 0.0)
+
+        def piled(uv, shape, o, together, move):
+            uv[o] = [list(q) for q in shape[o]]  # 每個物件各自占滿一張，疊在一起
+
+        def broken(uv, shape, o, together, move):
+            raise RuntimeError("u3dLayout")
+        self.assertAlmostEqual(self.layout(good)["leg"][0][2][0], 0.8)  # Maya 排得好就不動它
+        self.layout(piled)
+        self.layout(broken)
 
 
 class VersionTest(unittest.TestCase):

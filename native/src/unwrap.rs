@@ -312,6 +312,11 @@ impl<'a> Work<'a> {
         let limit = if hand { self.limit(area).max(1.16) } else { self.limit(area) };
         let goal = 1.0 + (limit - 1.0) * 1.1;
         let accept = 1.0 + (limit - 1.0) * 1.5;
+        // 細長條的正面：兩側都朝前的邊
+        let plain = |c: u32| {
+            let n = |c: usize| m.normal[m.face[c] as usize][2];
+            slim && n(c as usize).min(n(m.twin[c as usize] as usize)) > 0.2
+        };
         if self.loops_of(faces).is_empty() {
             // 封閉的形狀：從最低的地方往最遠的地方開一刀
             let verts: HashSet<u32> = faces.iter().flat_map(|&f| m.corners(f)).map(|c| m.v[c]).collect();
@@ -321,7 +326,12 @@ impl<'a> Work<'a> {
                 d(a).total_cmp(&d(b)).then(b.cmp(&a))
             }).unwrap();
             match self.cut_to(faces, &HashSet::from([low]), far) {
-                Some(path) => self.set_sewn(&path, false),
+                Some(path) => {
+                    self.set_sewn(&path, false);
+                    if slim {
+                        self.open_ends(faces, &all, &verts, &path, low, far, &self.effort(goal));
+                    }
+                }
                 None => {
                     self.set_sewn(&all, false);
                     return false;
@@ -329,6 +339,8 @@ impl<'a> Work<'a> {
             }
         }
         let mut best: Option<(Vec<(u32, V2)>, Quality)> = None;
+        // 細長條多切的那幾刀不一定越切越好，記住最好的一次
+        let mut champion: Option<(f64, Vec<u32>, Vec<(u32, V2)>, Quality)> = None;
         for round in 0..6 {
             if Instant::now() > self.end {
                 break;
@@ -340,6 +352,16 @@ impl<'a> Work<'a> {
                         let (x, q) = flatten_apart(&b.patch, &self.effort(goal))?;
                         Some((b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect(), q))
                     });
+                }
+            }
+            if slim {
+                if let Some(b) = &best {
+                    let open: Vec<u32> = all.iter().copied().filter(|&c| !self.sewn[c as usize]).collect();
+                    let seam = open.iter().map(|&c| m.seen[c as usize] * if plain(c) { 3.0 } else { 0.5 }).sum::<f64>() / area.sqrt();
+                    let score = 4.0 * (b.1.mean - 1.0) + 4.0 * b.1.bad + seam + if b.1.mean > accept || b.1.bad > (accept - 1.0) * 0.6 { 10.0 } else { 0.0 };
+                    if champion.as_ref().map_or(true, |c| score < c.0) {
+                        champion = Some((score, open, b.0.clone(), b.1));
+                    }
                 }
             }
             if best.as_ref().is_some_and(|b| b.1.mean <= goal) {
@@ -369,6 +391,15 @@ impl<'a> Work<'a> {
                     }
                 }
                 path.retain(|&c| self.sewn[c as usize]);
+                // 切口走到正面就停，除非不切過去真的攤不平
+                if best.as_ref().is_some_and(|b| b.1.mean <= accept && b.1.bad <= (accept - 1.0) * 0.6) {
+                    if let Some(k) = path.iter().position(|&c| plain(c)) {
+                        path.truncate(k);
+                    }
+                    if path.is_empty() {
+                        continue;
+                    }
+                }
                 self.set_sewn(&path, false);
                 let whole = self.pieces(faces).len() == 1;
                 let mut r = if whole { self.solve(faces, None, &self.effort(goal)) } else { None };
@@ -396,6 +427,11 @@ impl<'a> Work<'a> {
                 None => break,
             }
         }
+        if let Some((_, open, uv, q)) = champion {
+            self.set_sewn(&all, true);
+            self.set_sewn(&open, false);
+            best = Some((uv, q));
+        }
         match best {
             Some((uv, q)) if q.mean <= accept && q.bad <= (accept - 1.0) * 0.6 => {
                 let slot = self.charts.len() as u32;
@@ -408,6 +444,48 @@ impl<'a> Work<'a> {
                 false
             }
         }
+    }
+
+    /// 細長條的兩頭（眉頭那條邊、蓋子的邊緣）沿著邊緣往兩側打開，留最顯眼的一段當鉸鏈。
+    /// 哪一頭要打開都試過，挑變形和接縫加起來最少的。
+    #[allow(clippy::too_many_arguments)]
+    fn open_ends(&mut self, faces: &[u32], all: &[u32], verts: &HashSet<u32>, path: &[u32], low: u32, far: u32, effort: &Effort) {
+        let m = self.m;
+        let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+        let grow = |from: u32, to: u32| -> Vec<u32> {
+            let d = |v: u32| crate::geom::dist2(m.p[v as usize], m.p[from as usize]).sqrt();
+            let end: HashSet<u32> = verts.iter().copied().filter(|&v| d(v) >= 0.88 * d(to)).collect();
+            let ends = |c: u32| [m.v[c as usize], m.v[m.next[c as usize] as usize]];
+            let mut cut: HashSet<u32> = path.iter().flat_map(|&c| ends(c)).collect();
+            let mut left: Vec<u32> = all.iter().copied().filter(|&c| {
+                let t = m.twin[c as usize];
+                let front = m.normal[m.face[c as usize] as usize][2].min(m.normal[m.face[t as usize] as usize][2]);
+                c < t && front <= 0.2 && ends(c).iter().all(|v| end.contains(v))
+            }).collect();
+            left.sort_unstable_by(|&a, &b| m.seen[a as usize].total_cmp(&m.seen[b as usize]).then(a.cmp(&b)));
+            let mut out = Vec::new();
+            // 每次只接一條剛好一端碰到切口的邊，這樣永遠不會切成兩塊
+            while let Some(k) = left.iter().position(|&c| ends(c).iter().filter(|v| cut.contains(v)).count() == 1) {
+                let c = left.remove(k);
+                cut.extend(ends(c));
+                out.push(c);
+            }
+            out
+        };
+        let (a, b) = (grow(low, far), grow(far, low));
+        let both: Vec<u32> = a.iter().chain(&b).copied().collect();
+        let mut pick: (f64, Vec<u32>) = (f64::INFINITY, Vec::new());
+        for extra in [Vec::new(), a, b, both] {
+            self.set_sewn(&extra, false);
+            let r = self.solve(faces, None, effort);
+            self.set_sewn(&extra, true);
+            let seam = extra.iter().map(|&c| m.seen[c as usize]).sum::<f64>() / area.sqrt();
+            let score = r.map_or(50.0, |r| 4.0 * (r.1.mean - 1.0) + 4.0 * r.1.bad) + 0.5 * seam;
+            if score < pick.0 - 1e-9 {
+                pick = (score, extra);
+            }
+        }
+        self.set_sewn(&pick.1, false);
     }
 
     /// 從 from 裡任何一點切到 to，走最隱密、最直的路；左右對稱時優先走中線。
