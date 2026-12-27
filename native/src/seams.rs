@@ -154,7 +154,7 @@ impl Rays {
     }
 }
 
-fn root(up: &mut [u32], mut a: u32) -> u32 {
+pub(crate) fn root(up: &mut [u32], mut a: u32) -> u32 {
     while up[a as usize] != a {
         up[a as usize] = up[up[a as usize] as usize];
         a = up[a as usize];
@@ -442,7 +442,7 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
 fn centrality(m: &Mesh, star: &HashMap<u32, Vec<u32>>, verts: &[u32], elen: &[f64], size: f64) -> HashMap<u32, f64> {
     let from = |s: u32| {
         let mut d: HashMap<u32, f64> = HashMap::with_capacity(verts.len());
-        let mut heap = BinaryHeap::from([Link { key: 0.0, a: s, b: 0, sa: 0, sb: 0 }]);
+        let mut heap = BinaryHeap::from([Link { key: 0.0, a: s, b: 0 }]);
         while let Some(x) = heap.pop() {
             if d.contains_key(&x.a) {
                 continue;
@@ -452,7 +452,7 @@ fn centrality(m: &Mesh, star: &HashMap<u32, Vec<u32>>, verts: &[u32], elen: &[f6
                 let c = c as usize;
                 let w = if m.v[c] == x.a { m.v[m.next[c] as usize] } else { m.v[c] };
                 if !d.contains_key(&w) {
-                    heap.push(Link { key: x.key - elen[c], a: w, b: 0, sa: 0, sb: 0 });
+                    heap.push(Link { key: x.key - elen[c], a: w, b: 0 });
                 }
             }
         }
@@ -484,12 +484,10 @@ fn centrality(m: &Mesh, star: &HashMap<u32, Vec<u32>>, verts: &[u32], elen: &[f6
 }
 
 #[derive(Clone, Copy)]
-struct Link {
-    key: f64,
-    a: u32,
-    b: u32,
-    sa: u32,
-    sb: u32,
+pub(crate) struct Link {
+    pub key: f64,
+    pub a: u32,
+    pub b: u32,
 }
 impl PartialEq for Link {
     fn eq(&self, o: &Link) -> bool {
@@ -527,29 +525,31 @@ fn grow(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], limit: f64, extra
         }
     }
     let mut up: Vec<u32> = (0..n as u32).collect();
-    let mut stamp = vec![0u32; n];
     let mut heap: BinaryHeap<Link> = BinaryHeap::new();
     for a in 0..n as u32 {
-        heap.extend(near[a as usize].range(a + 1..).filter(|q| *q.1 + extra > 0.0).map(|(&b, &key)| Link { key, a, b, sa: 0, sb: 0 }));
+        heap.extend(near[a as usize].range(a + 1..).filter(|q| *q.1 + extra > 0.0).map(|(&b, &key)| Link { key, a, b }));
     }
     while let Some(x) = heap.pop() {
-        if stamp[x.a as usize] != x.sa || stamp[x.b as usize] != x.sb || up[x.a as usize] != x.a || up[x.b as usize] != x.b {
+        // 界線後來變過的，會用新的分數再排一次，舊的跳過
+        if near[x.a as usize].get(&x.b) != Some(&x.key) {
             continue;
         }
         let (a, b) = if near[x.a as usize].len() >= near[x.b as usize].len() { (x.a, x.b) } else { (x.b, x.a) };
         near[a as usize].remove(&b);
         up[b as usize] = a;
-        stamp[a as usize] += 1;
+        // 只有原本和 b 相鄰的界線會變，大塊的其他鄰居不用重排
         for (g, k) in std::mem::take(&mut near[b as usize]) {
             if g != a {
                 near[g as usize].remove(&b);
                 let e = near[a as usize].entry(g).or_default();
                 *e += k;
-                let e = *e;
-                near[g as usize].insert(a, e);
+                let key = *e;
+                near[g as usize].insert(a, key);
+                if key + extra > 0.0 {
+                    heap.push(Link { key, a, b: g });
+                }
             }
         }
-        heap.extend(near[a as usize].iter().filter(|q| *q.1 + extra > 0.0).map(|(&g, &key)| Link { key, a, b: g, sa: stamp[a as usize], sb: stamp[g as usize] }));
     }
     (0..n as u32).map(|i| root(&mut up, i)).collect()
 }
@@ -688,7 +688,7 @@ fn strips(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], index: &HashMap
             if !done[j as usize] {
                 let e = near[home[j as usize] as usize].get(&r).copied().unwrap_or((1.0, 0.0));
                 let key = if key == f64::INFINITY { -e.1 / e.0 } else { key - 0.3 };
-                heap.push(Link { key, a: j, b: r, sa: 0, sb: 0 });
+                heap.push(Link { key, a: j, b: r });
             }
         }
     };

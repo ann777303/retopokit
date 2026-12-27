@@ -3,6 +3,7 @@
 //!
 //! 每個函式出錯時都回傳 ERROR（或空指標），Python 那邊收到就改用自己的算法。
 
+mod factor;
 mod flatten;
 mod geom;
 mod panels;

@@ -367,6 +367,72 @@ class NativeTest(unittest.TestCase):
         with self.assertRaises(rk.NativeError):
             groups(pts, faces, kind=9)
 
+    def test_unwrap_keeps_large_pieces_whole(self):
+        def run(pts, faces, **k):
+            t = time.time()
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12, **k)
+            self.assertClean(faces, uv)
+            return n, mean, time.time() - t
+
+        # 螺絲：螺紋不能一圈一圈切開
+        def screw(a, b):
+            r = 1.0 + 0.16 * abs(2.0 * ((10.0 * b - a) % 1.0) - 1.0)
+            return r * math.cos(2 * math.pi * a), 4.0 * b, -r * math.sin(2 * math.pi * a)
+        pts, faces = tube(screw, 48, 80)
+        n, mean, _ = run(pts, faces)
+        self.assertLessEqual(n, 4)
+        self.assertLess(mean, 1.2)
+        # 甜甜圈：有把手的形狀也攤得開
+        def ring(a, b):
+            r = 1.0 + 0.3 * math.cos(2 * math.pi * b)
+            return r * math.cos(2 * math.pi * a), 0.3 * math.sin(2 * math.pi * b), -r * math.sin(2 * math.pi * a)
+        nu, nv = 48, 20
+        pts = [ring(i / float(nu), j / float(nv)) for j in range(nv) for i in range(nu)]
+        faces = [[j * nu + i, j * nu + (i + 1) % nu, (j + 1) % nv * nu + (i + 1) % nu, (j + 1) % nv * nu + i]
+                 for j in range(nv) for i in range(nu)]
+        self.assertLessEqual(run(pts, faces)[0], 4)
+        # 鐵網：正面一片、背面一片，洞的側面跟著走
+        cells, index, pts, faces = 17, {}, [], []
+
+        def at(i, j, k):
+            if (i, j, k) not in index:
+                index[i, j, k] = len(pts)
+                pts.append((i, j, 0.4 * k))
+            return index[i, j, k]
+        solid = lambda i, j: 0 <= i < cells and 0 <= j < cells and not (i % 2 and j % 2)
+        for i in range(cells):
+            for j in range(cells):
+                if not solid(i, j):
+                    continue
+                faces.append([at(i, j, 1), at(i + 1, j, 1), at(i + 1, j + 1, 1), at(i, j + 1, 1)])
+                faces.append([at(i, j, 0), at(i, j + 1, 0), at(i + 1, j + 1, 0), at(i + 1, j, 0)])
+                for di, dj, (a, b) in ((1, 0, ((1, 0), (1, 1))), (0, 1, ((1, 1), (0, 1))), (-1, 0, ((0, 1), (0, 0))), (0, -1, ((0, 0), (1, 0)))):
+                    if not solid(i + di, j + dj):
+                        p, q = (i + a[0], j + a[1]), (i + b[0], j + b[1])
+                        faces.append([at(p[0], p[1], 0), at(q[0], q[1], 0), at(q[0], q[1], 1), at(p[0], p[1], 1)])
+        self.assertLessEqual(run(pts, faces, kind=0)[0], 4)
+
+    def test_unwrap_big_meshes_in_time(self):
+        # 一大片平的面以前要算好幾分鐘
+        def wave(a, b):
+            return 4.0 * a, 0.02 * math.sin(20 * a) * math.sin(17 * b), 3.0 * b
+        pts, faces = tube(wave, 170, 150, closed=False)
+        ids = [i for f in faces for i in f]
+        t = time.time()
+        uv, chart, n, mean, part = CORE.unwrap(pts, [4] * len(faces), ids, 1.12)
+        self.assertEqual(n, 1)
+        self.assertLess(time.time() - t, 30.0)
+        # 時間到了就要停，停下來的結果也不能有翻面
+        def lump(a, b):
+            r = 1.0 + 0.25 * math.sin(14 * math.pi * a) * math.sin(9 * math.pi * b)
+            t = math.pi * (0.02 + 0.96 * b)
+            return r * math.sin(t) * math.cos(2 * math.pi * a), r * math.cos(t), -r * math.sin(t) * math.sin(2 * math.pi * a)
+        pts, faces = tube(lump, 160, 120)
+        t = time.time()
+        uv, chart, n, mean, part = CORE.unwrap(pts, [4] * len(faces), [i for f in faces for i in f], 1.12, seconds=2.0)
+        self.assertLess(time.time() - t, 25.0)
+        self.assertEqual(len(uv), 4 * len(faces))
+
     def test_unwrap_slider_and_bad_meshes(self):
         pts, faces = egg(16, 12)
         self.assertLess(self.unwrap(pts, faces, 0.0)[2], self.unwrap(pts, faces, 1.0)[2])

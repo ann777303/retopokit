@@ -389,7 +389,9 @@ pub fn label(m: &Mesh, groups: &[Vec<u32>], mirror: Option<&Mirror>) -> Vec<u32>
                     continue;
                 }
                 let (jump, neck) = if level == 0 { (1.6, 1.35) } else { (1.45, 1.15) };
-                let all: Vec<Cut> = a.tips().into_iter().flat_map(|t| a.cuts(t, jump, neck)).filter(|c| level == 0 || c.area > 0.01 * whole).collect();
+                let tips = a.tips();
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+                let all: Vec<Cut> = crate::unwrap::share(tips.len(), if a.faces.len() > 500 { threads } else { 1 }, |i| a.cuts(tips[i], jump, neck)).into_iter().flatten().filter(|c| level == 0 || c.area > 0.01 * whole).collect();
                 let chosen = a.choose(all, mirror);
                 if chosen.is_empty() {
                     continue;

@@ -3,6 +3,7 @@
 //! 做法是 SLIM（Rabinovich 等人，2017）：每一輪解一個加權最小平方，
 //! 再沿著不會翻面的方向走，讓每個三角形的形狀和大小都盡量和 3D 一樣。
 
+use crate::factor::Factor;
 use crate::geom::{dot, len, sub, V3};
 
 pub type V2 = [f64; 2];
@@ -125,6 +126,8 @@ struct System {
     /// 每個三角形 9 個 (i, j) 在 val 裡的位置
     slot: Vec<[usize; 9]>,
     rhs: Vec<V2>,
+    /// 直接分解的結果；數字稍微舊一點也還能拿來加速
+    factor: Option<Factor>,
 }
 
 impl System {
@@ -161,7 +164,7 @@ impl System {
                 s
             })
             .collect();
-        System { val: vec![[0.0; 3]; col.len()], rhs: vec![[0.0; 2]; n], off, col, diag, slot }
+        System { val: vec![[0.0; 3]; col.len()], rhs: vec![[0.0; 2]; n], off, col, diag, slot, factor: None }
     }
 
     /// rigid 為真時只求接近剛體（容許從翻面的狀態開始）。
@@ -223,19 +226,40 @@ impl System {
         }
     }
 
-    /// 共軛梯度法，從 x 開始找。
-    fn solve(&self, x: &mut [V2], max_iter: usize, tol: f64) {
+    /// 從 x 開始找。先用簡單的共軛梯度法，走不快就分解一次，之後的每一輪都沿用。
+    fn solve(&mut self, x: &mut [V2], at: &[V3], tol: f64) {
         let n = x.len();
-        let inv: Vec<[f64; 3]> = self
-            .diag
-            .iter()
-            .map(|&d| {
+        let limit = 60 + (n as f64).sqrt() as usize * 4;
+        if self.factor.is_none() {
+            if self.gradient(x, if n > 150_000 { limit } else { 24 }, tol) || n > 150_000 {
+                return;
+            }
+            self.factor = Some(Factor::new(&self.off, &self.col, at, n));
+        } else if self.gradient(x, 10, tol) {
+            return;
+        }
+        let mut f = self.factor.take().unwrap();
+        let ok = f.fill(&self.off, &self.col, &self.val);
+        self.factor = ok.then_some(f);
+        self.gradient(x, if ok { 30 } else { limit }, tol);
+    }
+
+    /// 共軛梯度法。回傳有沒有解到夠準。
+    fn gradient(&self, x: &mut [V2], max_iter: usize, tol: f64) -> bool {
+        let n = x.len();
+        let inv: Vec<[f64; 3]> = if self.factor.is_some() { Vec::new() } else {
+            self.diag.iter().map(|&d| {
                 let v = self.val[d];
                 let det = (v[0] * v[2] - v[1] * v[1]).max(1e-300);
                 [v[2] / det, -v[1] / det, v[0] / det]
-            })
-            .collect();
-        let pre = |r: &[V2], z: &mut [V2]| {
+            }).collect()
+        };
+        let mut room = Vec::new();
+        let mut pre = |r: &[V2], z: &mut [V2]| {
+            if let Some(f) = &self.factor {
+                f.solve(r, z, &mut room);
+                return;
+            }
             for i in 0..n {
                 z[i] = [inv[i][0] * r[i][0] + inv[i][1] * r[i][1],
                         inv[i][1] * r[i][0] + inv[i][2] * r[i][1]];
@@ -252,12 +276,12 @@ impl System {
         let stop = rz * tol * tol;
         for _ in 0..max_iter {
             if rz <= stop || rz < 1e-300 {
-                break;
+                return true;
             }
             self.mul(&d, &mut q);
             let dq = ip(&d, &q);
             if dq <= 0.0 || !dq.is_finite() {
-                break;
+                return true;
             }
             let a = rz / dq;
             for i in 0..n {
@@ -276,7 +300,95 @@ impl System {
                 }
             }
         }
+        rz <= stop
     }
+}
+
+/// 從中間開始一片一片攤開：每個三角形照原本的形狀接在旁邊那一片上。
+/// 不會變形，但繞一圈回來可能對不上、可能疊在一起，只拿來當起點。
+fn unfold(patch: &Patch) -> Vec<V2> {
+    let n = patch.pos.len();
+    let mut edge: std::collections::HashMap<(u32, u32), Vec<u32>> = std::collections::HashMap::with_capacity(patch.tris.len() * 2);
+    for (i, t) in patch.tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            edge.entry((a.min(b), a.max(b))).or_default().push(i as u32);
+        }
+    }
+    let mid = |i: usize| { let t = patch.tris[i].map(|v| patch.pos[v as usize]); [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0) };
+    let middle: Vec<V3> = (0..patch.tris.len()).map(mid).collect();
+    // 沿著表面走的距離和來的方向
+    let walk = |s: usize| {
+        let mut dist = vec![f64::INFINITY; patch.tris.len()];
+        let mut from = vec![usize::MAX; patch.tris.len()];
+        let mut heap = std::collections::BinaryHeap::from([crate::unwrap::Near { d: 0.0, i: s }]);
+        dist[s] = 0.0;
+        let mut list = Vec::new();
+        while let Some(crate::unwrap::Near { d, i }) = heap.pop() {
+            if d > dist[i] {
+                continue;
+            }
+            list.push(i);
+            let t = patch.tris[i];
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                for &j in &edge[&(a.min(b), a.max(b))] {
+                    let j = j as usize;
+                    let e = d + len(sub(middle[i], middle[j]));
+                    if e < dist[j] {
+                        dist[j] = e;
+                        from[j] = i;
+                        heap.push(crate::unwrap::Near { d: e, i: j });
+                    }
+                }
+            }
+        }
+        (list, dist, from)
+    };
+    let a = *walk(0).0.last().unwrap();
+    let (list, dist, from) = walk(a);
+    let mut s = *list.last().unwrap();
+    let half = 0.5 * dist[s];
+    while from[s] != usize::MAX && dist[s] > half {
+        s = from[s];
+    }
+    let (list, _, _) = walk(s);
+    let mut x = vec![[0.0; 2]; n];
+    let mut weight = vec![0.0; n];
+    let mut done = vec![false; n];
+    let [p, q, r] = patch.tris[s].map(|v| v as usize);
+    let (e, f) = (sub(patch.pos[q], patch.pos[p]), sub(patch.pos[r], patch.pos[p]));
+    let l = len(e).max(1e-300);
+    let c = dot(e, f) / l;
+    x[q] = [l, 0.0];
+    x[r] = [c, (dot(f, f) - c * c).max(0.0).sqrt()];
+    [p, q, r].iter().for_each(|&v| done[v] = true);
+    for (step, &i) in list.iter().enumerate().skip(1) {
+        let t = patch.tris[i];
+        // 剛放好的點，旁邊幾片都算出一個位置的話取平均
+        for k in 0..3 {
+            let (a, b, v) = (t[(k + 1) % 3] as usize, t[(k + 2) % 3] as usize, t[k] as usize);
+            if !done[a] || !done[b] || (done[v] && weight[v] == 0.0) {
+                continue;
+            }
+            let (e, f) = (sub(patch.pos[b], patch.pos[a]), sub(patch.pos[v], patch.pos[a]));
+            let l2 = dot(e, e).max(1e-300);
+            let u = dot(e, f) / l2;
+            let h = (dot(f, f) / l2 - u * u).max(0.0).sqrt();
+            let d = [x[b][0] - x[a][0], x[b][1] - x[a][1]];
+            let y = [x[a][0] + u * d[0] - h * d[1], x[a][1] + u * d[1] + h * d[0]];
+            let w = weight[v];
+            x[v] = [(x[v][0] * w + y[0]) / (w + 1.0), (x[v][1] * w + y[1]) / (w + 1.0)];
+            if !done[v] {
+                done[v] = true;
+                weight[v] = 1.0;
+            } else if step > 0 {
+                weight[v] += 1.0;
+            }
+            break;
+        }
+    }
+    x
 }
 
 /// 沿 d 最多走多遠才會有三角形翻面。
@@ -359,56 +471,35 @@ fn tutte(patch: &Patch) -> Option<Vec<V2>> {
             link(n + h, v as usize);
         }
     }
-    // 對稱正定，用共軛梯度法
+    // 每個點都是鄰居的平均；外圈固定
     let free: Vec<usize> = (0..total).filter(|&i| !fixed[i]).collect();
-    let apply = |p: &[V2], out: &mut [V2]| {
+    if !free.is_empty() {
+        let mut at = vec![usize::MAX; total];
+        free.iter().enumerate().for_each(|(k, &i)| at[i] = k);
+        let (mut off, mut col, mut val, mut rhs) = (vec![0], Vec::new(), Vec::new(), Vec::new());
         for &i in &free {
-            let mut s = [nb[i].len() as f64 * p[i][0], nb[i].len() as f64 * p[i][1]];
+            let mut b = [0.0; 2];
+            col.push(at[i]);
+            val.push([nb[i].len() as f64, 0.0, nb[i].len() as f64]);
             for &j in &nb[i] {
-                s[0] -= p[j][0];
-                s[1] -= p[j][1];
+                if fixed[j] {
+                    b = [b[0] + x[j][0], b[1] + x[j][1]];
+                } else {
+                    col.push(at[j]);
+                    val.push([-1.0, 0.0, -1.0]);
+                }
             }
-            out[i] = s;
+            off.push(col.len());
+            rhs.push(b);
         }
-    };
-    let mut r = vec![[0.0; 2]; total];
-    apply(&x, &mut r);
-    r.iter_mut().for_each(|v| *v = [-v[0], -v[1]]);
-    let z0 = |r: &Vec<V2>| -> Vec<V2> {
-        r.iter().zip(&nb).map(|(v, l)| { let k = 1.0 / l.len().max(1) as f64; [v[0] * k, v[1] * k] }).collect()
-    };
-    let ip = |a: &[V2], b: &[V2]| free.iter().map(|&i| a[i][0] * b[i][0] + a[i][1] * b[i][1]).sum::<f64>();
-    let mut z = z0(&r);
-    let mut d = vec![[0.0; 2]; total];
-    free.iter().for_each(|&i| d[i] = z[i]);
-    let mut q = vec![[0.0; 2]; total];
-    let mut rz = ip(&r, &z);
-    let stop = rz * 1e-24;
-    for _ in 0..(4 * total + 50).min(6000) {
-        if rz <= stop || rz < 1e-300 {
-            break;
+        let pos: Vec<V3> = free.iter().map(|&i| patch.pos.get(i).copied().unwrap_or([0.0; 3])).collect();
+        let mut f = Factor::new(&off, &col, &pos, free.iter().filter(|&&i| i < n).count());
+        if !f.fill(&off, &col, &val) {
+            return None;
         }
-        apply(&d, &mut q);
-        let dq = ip(&d, &q);
-        if dq <= 0.0 {
-            break;
-        }
-        let a = rz / dq;
-        for &i in &free {
-            for k in 0..2 {
-                x[i][k] += a * d[i][k];
-                r[i][k] -= a * q[i][k];
-            }
-        }
-        z = z0(&r);
-        let next = ip(&r, &z);
-        let b = next / rz;
-        rz = next;
-        for &i in &free {
-            for k in 0..2 {
-                d[i][k] = z[i][k] + b * d[i][k];
-            }
-        }
+        let mut y = vec![[0.0; 2]; free.len()];
+        f.solve(&rhs, &mut y, &mut Vec::new());
+        free.iter().zip(y).for_each(|(&i, u)| x[i] = u);
     }
     x.truncate(n);
     patch.tris.iter().all(|t| signed_volume(t, &x)).then_some(x)
@@ -437,53 +528,226 @@ pub struct Effort {
     pub solve: f64,
     /// 希望達到的平均拉伸；看進步的速度知道到不了時就提早放棄（0 = 不放棄）
     pub target: f64,
+    /// 到這個時間就停：試接的算失敗，其他的有多少算多少
+    pub until: std::time::Instant,
+    /// 網子：洞很窄，側面往洞裡攤會撞在一起，要一邊攤一邊把洞撐著
+    pub net: bool,
 }
 
-/// 攤平。start 是起點（可以有翻面，會先試著救）。失敗回傳 None。
+/// 攤平。start 是起點（可以有翻面，會先試著救）。沒給起點就先照原本的形狀展開，不行再從圓形開始。
+/// 失敗、或自己疊在一起，回傳 None。
 pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option<(Vec<V2>, Quality)> {
     let tris = rest(patch);
     let n = patch.pos.len();
     let mut sys = System::new(n, &tris);
-    let cg = 60 + (n as f64).sqrt() as usize * 4;
-    let mut x = match start {
-        Some(s) if s.len() == n && s.iter().flatten().all(|v| v.is_finite()) => {
-            let mut s = s;
-            let mut left = flips(patch, &s);
-            let mut stuck = 0;
-            for _ in 0..12 {
-                if left == 0 || (effort.target > 0.0 && stuck >= 2) {
-                    break;
+    let given = start.filter(|s| s.len() == n && s.iter().flatten().all(|v| v.is_finite()));
+    // 只是試接的話，擺好位置還是一直翻面就是接不起來
+    if let Some(s) = given {
+        if effort.net {
+            let r = stretch_net(patch, tris, s, effort);
+            return r.filter(|r| !overlaps(patch, &r.0));
+        }
+        if let Some(x) = settle(patch, &tris, &mut sys, s, effort.target > 0.0) {
+            let r = descend(patch, &tris, &mut sys, x, effort, 2);
+            return r.filter(|r| !overlaps(patch, &r.0));
+        }
+        if effort.target > 0.0 {
+            return None;
+        }
+    } else {
+        let u = unfold(patch);
+        let s = settle(patch, &tris, &mut sys, u, true);
+        if let Some(x) = s {
+            if let Some(r) = descend(patch, &tris, &mut sys, x, effort, 2) {
+                if !overlaps(patch, &r.0) {
+                    return Some(r);
                 }
-                sys.fill(&tris, &s, true, &[]);
-                sys.solve(&mut s, cg, 1e-2);
-                let now = flips(patch, &s);
-                stuck = if now < left { 0 } else { stuck + 1 };
-                left = now;
-            }
-            match left {
-                0 => s,
-                // 只是試接的話，擺好位置還是一直翻面就是接不起來
-                _ if effort.target > 0.0 => return None,
-                _ => tutte(patch)?,
             }
         }
-        _ => tutte(patch)?,
-    };
-    let mut e = energy(&tris, &x);
+    }
+    let x = tutte(patch);
+    let r = descend(patch, &tris, &mut sys, x?, effort, 5);
+    r.filter(|r| !overlaps(patch, &r.0))
+}
+
+/// 多邊形（逆時針）切成三角形。
+fn clip(l: &[u32], x: &[V2], out: &mut Vec<[usize; 3]>) {
+    let p = |v: u32| x[v as usize];
+    let turn = |a: V2, b: V2, c: V2| (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    let mut l = l.to_vec();
+    let mut from = 0;
+    while l.len() >= 3 {
+        let n = l.len();
+        let ear = |i: usize| {
+            let (a, b, c) = (l[(i + n - 1) % n], l[i], l[(i + 1) % n]);
+            let (pa, pb, pc) = (p(a), p(b), p(c));
+            turn(pa, pb, pc) > 0.0 && l.iter().all(|&v| {
+                let q = p(v);
+                v == a || v == b || v == c || !(turn(pa, pb, q) >= 0.0 && turn(pb, pc, q) >= 0.0 && turn(pc, pa, q) >= 0.0)
+            })
+        };
+        let wide = |i: usize| { let (a, c) = (p(l[(i + n - 1) % n]), p(l[(i + 1) % n])); (a[0] - c[0]).hypot(a[1] - c[1]) };
+        let pick = if n < 120 {
+            (0..n).filter(|&i| ear(i)).min_by(|&i, &j| wide(i).total_cmp(&wide(j)))
+        } else {
+            (0..n).map(|k| (from + k) % n).find(|&i| ear(i))
+        };
+        let Some(i) = pick else { return };
+        out.push([l[(i + n - 1) % n] as usize, l[i] as usize, l[(i + 1) % n] as usize]);
+        l.remove(i);
+        from = i + 1;
+    }
+}
+
+/// 洞的裡面、還有外圈凹進去的地方，都用三角形填起來。
+fn padding(loops: &[Vec<u32>], x: &[V2]) -> Vec<[usize; 3]> {
+    let twice = |l: &[u32]| (0..l.len()).map(|i| { let (a, b) = (x[l[i] as usize], x[l[(i + 1) % l.len()] as usize]); a[0] * b[1] - b[0] * a[1] }).sum::<f64>();
+    let mut out = Vec::new();
+    for l in loops {
+        if twice(l) < 0.0 {
+            let l: Vec<u32> = l.iter().rev().copied().collect();
+            clip(&l, x, &mut out);
+            continue;
+        }
+        // 外圈：先找最外面的凸包，凸包和外圈之間的空隙一格一格填
+        let n = l.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&i, &j| { let (a, b) = (x[l[i] as usize], x[l[j] as usize]); a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])) });
+        let mut hull: Vec<usize> = Vec::new();
+        for pass in 0..2 {
+            let mut half: Vec<usize> = Vec::new();
+            let mut add = |i: usize| {
+                while half.len() > 1 {
+                    let [a, b] = [half[half.len() - 2], half[half.len() - 1]].map(|i| x[l[i] as usize]);
+                    let c = x[l[i] as usize];
+                    if (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) > 0.0 {
+                        break;
+                    }
+                    half.pop();
+                }
+                half.push(i);
+            };
+            if pass == 0 { order.iter().for_each(|&i| add(i)) } else { order.iter().rev().for_each(|&i| add(i)) }
+            half.pop();
+            hull.extend(half);
+        }
+        hull.sort_unstable();
+        for (k, &i) in hull.iter().enumerate() {
+            let j = hull[(k + 1) % hull.len()];
+            let gap = (j + n - i) % n;
+            if gap > 1 {
+                let l: Vec<u32> = (0..=gap).rev().map(|d| l[(i + d) % n]).collect();
+                clip(&l, x, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// 把空的地方用很軟的三角形填起來再攤（Jiang 等人，2017 的做法）：
+/// 填的三角形不能翻面，所以洞的兩邊、外圈的凹槽都不會撞在一起。
+fn stretch_net(patch: &Patch, mut tris: Vec<Tri>, mut x: Vec<V2>, effort: &Effort) -> Option<(Vec<V2>, Quality)> {
+    let real = tris.len();
+    if flips(patch, &x) > 0 || overlaps(patch, &x) {
+        x = tutte(patch)?;
+    }
+    let total = tris.iter().map(|t| t.area).sum::<f64>();
+    // 面很多的不用每一輪都重填
+    let every = if real > 6000 { 4 } else { 1 };
+    let mut soft = Vec::new();
+    let mut sys: Option<System> = None;
+    for it in 0..80 {
+        if std::time::Instant::now() > effort.until {
+            break;
+        }
+        if it % every == 0 {
+            soft = padding(&patch.loops, &x);
+        }
+        tris.truncate(real);
+        // 太軟會一直卡在快翻過去的地方，太硬會把網子壓扁
+        let weight = 1e-3 * total / real as f64;
+        for &t in &soft {
+            let [a, b, c] = t.map(|v| x[v]);
+            let d = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            let g = [[(b[1] - c[1]) / d, (c[0] - b[0]) / d], [(c[1] - a[1]) / d, (a[0] - c[0]) / d], [(a[1] - b[1]) / d, (b[0] - a[0]) / d]];
+            tris.push(Tri { v: t, g, area: weight });
+        }
+        if it % every == 0 {
+            sys = None;
+        }
+        let sys = sys.get_or_insert_with(|| System::new(x.len(), &tris));
+        let e = energy(&tris, &x);
+        if !e.is_finite() {
+            return None;
+        }
+        sys.fill(&tris, &x, false, &[]);
+        let mut y = x.clone();
+        sys.solve(&mut y, &patch.pos, effort.solve);
+        let d: Vec<V2> = y.iter().zip(&x).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
+        let mut step = (0.8 * max_step(&tris, &x, &d)).min(1.0);
+        let mut gain = 0.0;
+        for _ in 0..30 {
+            let t: Vec<V2> = x.iter().zip(&d).map(|(a, b)| [a[0] + step * b[0], a[1] + step * b[1]]).collect();
+            let et = energy(&tris, &t);
+            if et < e {
+                gain = (e - et) / e;
+                x = t;
+                break;
+            }
+            step *= 0.5;
+        }
+        if gain < 1e-3 && it > 2 || gain == 0.0 {
+            break;
+        }
+    }
+    tris.truncate(real);
+    (flips(patch, &x) == 0).then(|| { let q = quality(&tris, &x); (x, q) })
+}
+
+/// 每一片都盡量維持原本的形狀，看翻過去的面能不能自己翻回來。
+fn settle(patch: &Patch, tris: &[Tri], sys: &mut System, mut x: Vec<V2>, hurry: bool) -> Option<Vec<V2>> {
+    let mut left = flips(patch, &x);
+    let mut stuck = 0;
+    for _ in 0..12 {
+        if left == 0 || (hurry && stuck >= 2) {
+            break;
+        }
+        sys.fill(tris, &x, true, &[]);
+        sys.solve(&mut x, &patch.pos, 1e-2);
+        let now = flips(patch, &x);
+        stuck = if now < left { 0 } else { stuck + 1 };
+        left = now;
+    }
+    (left == 0).then_some(x)
+}
+
+/// 從沒有翻面的起點開始，一輪一輪減少變形。patience 是至少走幾輪才判斷到不了目標。
+fn descend(patch: &Patch, tris: &[Tri], sys: &mut System, mut x: Vec<V2>, effort: &Effort, patience: usize) -> Option<(Vec<V2>, Quality)> {
+    let mut e = energy(tris, &x);
     if !e.is_finite() {
         return None;
     }
     let mut last = f64::INFINITY;
-    for it in 0..effort.iterations {
-        sys.fill(&tris, &x, false, &[]);
+    // 離目標還很遠時多走幾輪
+    let far = e > 3.0;
+    let mut path = Vec::new();
+    for it in 0..effort.iterations + if far { 15 } else { 0 } {
+        if std::time::Instant::now() > effort.until {
+            if effort.target > 0.0 {
+                return None;
+            }
+            break;
+        }
+        let before = e;
+        sys.fill(tris, &x, false, &[]);
         let mut y = x.clone();
-        sys.solve(&mut y, cg, effort.solve);
+        sys.solve(&mut y, &patch.pos, effort.solve);
         let d: Vec<V2> = y.iter().zip(&x).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
-        let mut step = (0.9 * max_step(&tris, &x, &d)).min(1.0);
+        let mut step = (0.9 * max_step(tris, &x, &d)).min(1.0);
         let mut moved = false;
         for _ in 0..30 {
             let t: Vec<V2> = x.iter().zip(&d).map(|(a, b)| [a[0] + step * b[0], a[1] + step * b[1]]).collect();
-            let et = energy(&tris, &t);
+            let et = energy(tris, &t);
             if et < e {
                 moved = e - et > effort.tol * e;
                 x = t;
@@ -495,15 +759,20 @@ pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option
         if !moved {
             break;
         }
+        // 走了幾輪還差很遠、又進步得慢，就是攤不平
+        path.push(e);
+        if far && e > 2.5 && (it >= 6 && e > 0.75 * path[it - 4] || it >= 25) {
+            return None;
+        }
         if effort.target > 0.0 {
-            let now = quality(&tris, &x).mean;
-            if it >= 2 && now > effort.target && now - effort.target > 5.0 * (last - now) {
+            let now = quality(tris, &x).mean;
+            if it >= patience && now > effort.target && now - effort.target > 5.0 * (last - now) && e > 0.9 * before {
                 break;
             }
             last = now;
         }
     }
-    (flips(patch, &x) == 0).then(|| { let q = quality(&tris, &x); (x, q) })
+    (flips(patch, &x) == 0).then(|| { let q = quality(tris, &x); (x, q) })
 }
 
 /// 邊界有沒有自己交叉。沒有面翻過去、邊界又不交叉，整塊就不會重疊。
