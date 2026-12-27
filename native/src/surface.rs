@@ -123,9 +123,41 @@ impl Surface {
 
     /// 表面上離 p 最近的點。p 不是正常數字時原樣傳回。
     pub fn closest(&self, p: V3) -> V3 {
-        if !p.iter().all(|c| c.is_finite()) {
-            return p;
+        self.search(p, None).0
+    }
+
+    fn normal(&self, tri: u32) -> V3 {
+        let [a, b, c] = self.corners(tri);
+        let n = cross(sub(b, a), sub(c, a));
+        let l = len(n);
+        if l > 0.0 { n.map(|k| k / l) } else { [0.0; 3] }
+    }
+
+    /// 離 p 最近的那個面朝哪邊。
+    pub fn facing(&self, p: V3) -> V3 {
+        self.search(p, None).1.map_or([0.0; 3], |t| self.normal(t))
+    }
+
+    /// 最近點，但不會跳到背對背的另一面（耳朵、衣服、髮片這種薄的地方）。
+    /// side 是這個點所在那一面的方向，會跟著更新。
+    pub fn closest_same_side(&self, p: V3, side: &mut V3) -> V3 {
+        match self.search(p, Some(*side)) {
+            (q, Some(t)) => {
+                let n = self.normal(t);
+                if n != [0.0; 3] {
+                    *side = n;
+                }
+                q
+            }
+            _ => self.closest(p),
         }
+    }
+
+    fn search(&self, p: V3, side: Option<V3>) -> (V3, Option<u32>) {
+        if !p.iter().all(|c| c.is_finite()) {
+            return (p, None);
+        }
+        let mut hit = None;
         let mut best = p;
         let mut best_d = f64::INFINITY;
         let mut stack = [(0u32, 0.0f64); 64];
@@ -142,9 +174,11 @@ impl Surface {
                     let [a, b, c] = self.corners(t);
                     let q = closest_on_triangle(p, a, b, c);
                     let dq = dist2(p, q);
-                    if dq < best_d {
+                    // 轉 90 度的硬邊可以走過去，只擋住反面
+                    if dq < best_d && side.map_or(true, |s| dot(s, self.normal(t)) > -0.35) {
                         best_d = dq;
                         best = q;
+                        hit = Some(t);
                     }
                 }
                 continue;
@@ -158,7 +192,7 @@ impl Surface {
             stack[top + 1] = near;
             top += 2;
         }
-        best
+        (best, hit)
     }
 
     /// 用通過 center、法向 normal 的平面切，只看有頂點在半徑 radius 內的三角形。

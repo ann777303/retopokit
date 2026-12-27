@@ -3,9 +3,14 @@
 //!
 //! 每個函式出錯時都回傳 ERROR（或空指標），Python 那邊收到就改用自己的算法。
 
+mod flatten;
 mod geom;
+mod panels;
+mod seams;
+mod parts;
 mod smooth;
 mod surface;
+mod unwrap;
 
 use geom::V3;
 use smooth::Neighbors;
@@ -195,5 +200,64 @@ pub unsafe extern "C" fn rk_relax(
         let pos = output(pos as *mut V3, n)?;
         smooth::relax(pos, &nb, ids, iterations, strength, surface.as_ref());
         Some(iterations as i64)
+    })
+}
+
+/// 自動拆 UV。uv 收每個面角的 UV，chart 收每個面屬於哪一塊，part 收屬於哪個部位，mean 收平均拉伸。
+/// kind：0 不分組、1 自動判斷、2 生物（依部位）、3 道具（依板件）。
+/// 回傳有幾塊。
+///
+/// # Safety
+/// points 要有 n_points * 3 個數字，counts 有 n_faces 個，ids 有 n_ids 個；
+/// uv 要能放 n_ids * 2 個數字，chart、part 要能放 n_faces 個。
+#[no_mangle]
+pub unsafe extern "C" fn rk_unwrap(
+    points: *const f64,
+    n_points: usize,
+    counts: *const i32,
+    n_faces: usize,
+    ids: *const i32,
+    n_ids: usize,
+    stretch: f64,
+    symmetric: i32,
+    kind: i32,
+    seconds: f64,
+    uv: *mut f64,
+    chart: *mut i32,
+    part: *mut i32,
+    mean: *mut f64,
+) -> i64 {
+    guard(|| {
+        let kind = match kind {
+            0 => unwrap::Kind::Whole,
+            1 => unwrap::Kind::Auto,
+            2 => unwrap::Kind::Creature,
+            3 => unwrap::Kind::Prop,
+            _ => return None,
+        };
+        let o = unwrap::Options { stretch, symmetric: symmetric != 0, kind, seconds };
+        let r = unwrap::unwrap(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?, &o)?;
+        output(uv as *mut [f64; 2], n_ids)?.copy_from_slice(&r.uv);
+        output(chart, n_faces)?.copy_from_slice(&r.chart);
+        output(part, n_faces)?.copy_from_slice(&r.part);
+        *mean.as_mut()? = r.mean;
+        Some(r.charts as i64)
+    })
+}
+
+/// 研究用：每條內部邊的線索，拿來和美術師的切線對照。正式版不含這個。
+/// edge 收 (點, 點)，feat 收 seams::N 個數字，score 收像不像切線；要能放 n_ids 條邊。回傳幾條。
+///
+/// # Safety
+/// 陣列長度的規則和 rk_unwrap 一樣。
+#[cfg(feature = "study")]
+#[no_mangle]
+pub unsafe extern "C" fn rk_study(points: *const f64, n_points: usize, counts: *const i32, n_faces: usize, ids: *const i32, n_ids: usize, edge: *mut i32, feat: *mut f32, score: *mut f64) -> i64 {
+    guard(|| {
+        let (e, x, z) = unwrap::study(input(points as *const V3, n_points)?, input(counts, n_faces)?, input(ids, n_ids)?)?;
+        output(edge as *mut [i32; 2], n_ids)?[..e.len()].copy_from_slice(&e);
+        output(feat as *mut [f32; seams::N], n_ids)?[..x.len()].copy_from_slice(&x);
+        output(score, n_ids)?[..z.len()].copy_from_slice(&z);
+        Some(e.len() as i64)
     })
 }
