@@ -484,6 +484,14 @@ impl<'a> Work<'a> {
                 }
             }
         }
+        // 開口比面積小太多的（半個箱子、幾乎封閉的殼）一定攤不平。面很多時試一次要好幾秒，直接放棄
+        if faces.len() > 3000 {
+            let rims: Vec<f64> = self.loops_of(faces).iter().map(|l| self.length(l) / area.sqrt()).collect();
+            if rims.iter().filter(|&&l| l > knob("RING", 0.35)).count() < 2 && rims.iter().all(|&l| l < knob("RIM", 2.4)) {
+                self.set_sewn(&all, false);
+                return false;
+            }
+        }
         let mut best: Option<(Vec<(u32, V2)>, Quality)> = None;
         for round in 0..6 {
             if Instant::now() > self.end {
@@ -2415,7 +2423,6 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
         -lo / size
     };
     let mirror = if o.symmetric { mirror_of(&m, zero).map(std::sync::Arc::new) } else { None };
-    let end = Instant::now() + Duration::from_secs_f64(o.seconds.clamp(0.1, 3600.0));
     // 不同部位（板件）之間當成沒有相連，後面自然會分開拆
     let part = grouping(&mut m, mirror.as_deref(), o);
     for c in 0..m.v.len() {
@@ -2429,6 +2436,8 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
     // 分組不一定左右完全一樣，重新確認哪些面還對得上
     let mirror = if mirror.is_some() { mirror_of(&m, zero) } else { None };
     let jobs = Job::split(&m, mirror.as_ref());
+    // 決定在哪裡切的時間不算，都留給攤平
+    let end = Instant::now() + Duration::from_secs_f64(o.seconds.clamp(0.1, 3600.0));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     // 先每一塊都試著整塊攤開，不滿意的才分成小塊慢慢接
     let first = share(jobs.len(), threads, |i| jobs[i].whole(o, Instant::now() + end.saturating_duration_since(Instant::now()).mul_f64(0.4)));
