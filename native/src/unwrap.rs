@@ -341,7 +341,9 @@ impl<'a> Work<'a> {
         // 網子怎麼切接縫都很長，太長之後就不要再照長度扣分
         let seam = 0.5 * seam / area.sqrt();
         let seam = if seam > 3.0 { 3.0 * (1.0 + (seam / 3.0).ln()) } else { seam };
-        Some(seam + 0.12 * slots.len() as f64 + 4.0 * (mean / area - 1.0))
+        // 只靠一個小角連著的兩塊、繞來繞去的細帶，攤開後周圍都是空的，不如分開
+        let empty: f64 = slots.iter().map(|&x| self.empty(x)).sum::<f64>() / area;
+        Some(seam + knob("EMPTY", 0.15) * empty.min(10.0) + 0.12 * slots.len() as f64 + 4.0 * (mean / area - 1.0))
     }
 
     /// 有把手（像馬克杯的耳朵、整圈相通的管子）的形狀攤不平，要先沿著把手切開。
@@ -449,6 +451,25 @@ impl<'a> Work<'a> {
             root = (0..count as u32).max_by_key(|&v| (degree[v as usize], std::cmp::Reverse(v))).unwrap();
         }
         best.map(|b| b.1)
+    }
+
+    /// 這一片用最小的長方形框起來，框裡有多少是空的（面積）。圈圈中間的洞不算，那裡還能放別的。
+    fn empty(&self, slot: u32) -> f64 {
+        let Some(c) = &self.charts[slot as usize] else { return 0.0 };
+        let rim: Vec<V2> = c.faces.iter().flat_map(|&f| self.m.corners(f)).filter(|&c| !self.sewn[c]).map(|c| self.uv[c]).collect();
+        let least = (0..45).map(|k| {
+            let (s, c) = (k as f64 * 2.0).to_radians().sin_cos();
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for u in &rim {
+                let p = [c * u[0] - s * u[1], s * u[0] + c * u[1]];
+                (0..2).for_each(|i| { lo[i] = lo[i].min(p[i]); hi[i] = hi[i].max(p[i]); });
+            }
+            (hi[0] - lo[0]) * (hi[1] - lo[1])
+        }).fold(f64::INFINITY, f64::min);
+        let inside = self.loops_of(&c.faces).iter().map(|l| {
+            0.5 * (0..l.len()).map(|i| { let (a, b) = (self.uv[l[i] as usize], self.uv[l[(i + 1) % l.len()] as usize]); a[0] * b[1] - b[0] * a[1] }).sum::<f64>()
+        }).fold(c.area, f64::max);
+        if least.is_finite() { (least - inside).max(0.0) } else { 0.0 }
     }
 
     /// 切法二的主體。成功時把這些面放成一片。
@@ -2598,7 +2619,7 @@ impl Job {
 
     /// 整塊攤開就很好，不用再試別的。
     fn fine(&self, w: &Work) -> bool {
-        let one = self.faces.len() > 5000 && w.alive().len() == 1;
+        let one = self.faces.len() > 5000 && w.alive().len() == 1 && w.empty(w.alive()[0]) < self.m.area.iter().sum::<f64>();
         w.rate(&self.all()).is_some_and(|r| one || r < knob("FINE", 0.25))
     }
 
