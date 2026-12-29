@@ -2,23 +2,23 @@
   "version": "0.11.0",
   "notes": "FaceLoop 和 PT 材質合併進來了，不用再裝獨立版。「重拓樸」分頁多了「自動做頭」：選雕刻好的頭，自動做出有眼圈、嘴圈和耳朵的四邊面低模。新的「PT 材質」分頁：把 Substance Painter 輸出的貼圖一鍵接成材質（自動做頭需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
-    "core": 6,
-    "source": "3f3f642574266fb00f1f8f634565cdb5c5ed1f4a5c8cf132cf5f6161cc267aea",
+    "core": 7,
+    "source": "6cf95e034f931a401fd257a097e10b5568b0282981ff1f9071eccccfb188919f",
     "files": {
       "linux64": {
-        "path": "native/bin/retopokit_core_v6_linux64.so",
-        "sha256": "b80ef1a16fd21685b0bc2896afc4acb24e7f6ebafdba007a51eac4ae7f7d3c15",
-        "size": 1681536
+        "path": "native/bin/retopokit_core_v7_linux64.so",
+        "sha256": "f8151d5c9d093beee6f3802151c090701ed051b69709db23bee4fb90cd760f34",
+        "size": 4615192
       },
       "macos": {
-        "path": "native/bin/retopokit_core_v6_macos.dylib",
-        "sha256": "caa0f007aa3f05d40ec6353b8dacba03f2378ebac8ffefbd1353bf3338391876",
-        "size": 2961632
+        "path": "native/bin/retopokit_core_v7_macos.dylib",
+        "sha256": "833a59d0802920c4e6d0c4bc786fb9ab76eaff5ac9d8799acb207f3e88ecbd69",
+        "size": 8800832
       },
       "win64": {
-        "path": "native/bin/retopokit_core_v6_win64.dll",
-        "sha256": "6ebdef4a5faff9b5b544951eefc7a2482242563de598d4755a500e9973786b07",
-        "size": 1889280
+        "path": "native/bin/retopokit_core_v7_win64.dll",
+        "sha256": "4597e93a6bd3eed335e3e9d086f9e7d791630957665aa1e7dec616c69d0811c9",
+        "size": 4926976
       }
     }
   }
