@@ -760,6 +760,155 @@ class LayoutTest(unittest.TestCase):
         self.layout(broken)
 
 
+class FaceTest(unittest.TestCase):
+    """自動做頭。測試的頭在 tests/head.json：Y 朝上、臉朝 +Z、左右對稱，高 20。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "tests", "head.json")) as f:
+            cls.head = [tuple(p) for p in json.load(f)["points"]]
+        cls.template = CORE.face_template()
+        faces = cls.template["levels"][3]["faces"]
+        cls.tris = rk._ints(i for a, b, c, d in faces for i in (a, b, c, a, c, d))
+
+    @staticmethod
+    def flat(points):
+        return rk._doubles(rk._to_face_space(p, True) for p in points)
+
+    def run_job(self, job):
+        """等到算完，回傳狀態。"""
+        end = time.time() + 120
+        while job.poll()[0] == job.RUNNING:
+            self.assertLess(time.time(), end)
+            time.sleep(0.01)
+        return job.poll()[0]
+
+    def fit(self, points, *args, **kw):
+        job = rk.FaceJob.fit(CORE, self.flat(points), self.tris, *args, **kw)
+        self.assertEqual(self.run_job(job), job.DONE, job.error())
+        return job
+
+    def gap(self, points, sculpt):
+        """每個點離雕刻多遠，單位是頭高。"""
+        near = rk.NativeSurface(CORE, [rk._to_face_space(p, True) for p in sculpt], self.tris).closest(points)
+        return [rk.v_dist(a, b) / 20.0 for a, b in zip(points, near)]
+
+    def test_template_is_all_quads(self):
+        for lod, about in zip(self.template["levels"], (900, 1400, 2000, 3200)):
+            self.assertLess(abs(len(lod["faces"]) - about), 60)
+            self.assertTrue(all(len(set(f)) == 4 for f in lod["faces"]))
+            self.assertEqual(set(i for f in lod["faces"] for i in f), set(range(lod["count"])))
+            edges = {}
+            for f in lod["faces"]:
+                for k in range(4):
+                    e = tuple(sorted((f[k], f[k - 1])))
+                    edges[e] = edges.get(e, 0) + 1
+            self.assertLessEqual(max(edges.values()), 2)  # 沒有三個面共用一條邊
+            for key in rk.FACE_SETS:
+                self.assertTrue(all(i < lod["count"] for i in lod["sets"][key]))
+
+    def test_fits_every_density(self):
+        for level, lod in enumerate(self.template["levels"]):
+            job = self.fit(self.head, level)
+            cage = rk._rows(job.points(job.CAGE), 3)
+            self.assertEqual(len(cage), lod["count"])
+            loose = set(lod["sets"]["loose"])
+            gap = [g for i, g in enumerate(self.gap(cage, self.head)) if i not in loose]
+            self.assertLess(max(gap), 0.01)
+            info = job.info()
+            self.assertTrue(info["symmetric"])
+            self.assertFalse(info["unsure"])
+            for x, y, z in cage:  # 左右對稱：鏡像過去也有一個點
+                self.assertLess(min(abs(a + x) + abs(b - y) + abs(c - z) for a, b, c in cage), 0.05)
+
+    def test_finds_features_when_turned(self):
+        """頭轉了方向、換了大小和位置，五官還是要落在對的地方。"""
+        c, s = math.cos(2.2), math.sin(2.2)
+
+        def move(p):
+            return (0.1 * (c * p[0] + s * p[2]) + 3, 0.1 * p[1] - 1, 0.1 * (c * p[2] - s * p[0]) + 5)
+        moved = [move(p) for p in self.head]
+        job = self.fit(moved)
+        full = rk._rows(job.points(job.FULL), 3)
+        for name, i in self.template["marks"].items():
+            want = rk._to_face_space(moved[i], True)
+            self.assertLess(rk.v_dist(full[i], want), 0.06, name)  # 頭高 2，所以是 3%
+
+    def test_marks_pull_the_features(self):
+        i = self.template["marks"]["nose"]
+        marks = dict((k, rk._to_face_space(self.head[k], True)) for k in self.template["marks"].values())
+        marks[i] = rk.v_add(marks[i], (0.0, 0.0, 0.6))  # 鼻尖往上拉
+        job = self.fit(self.head, 1, marks=marks)
+        moved = rk._rows(job.points(job.FULL), 3)[i]
+        self.assertGreater(moved[2] - self.head[i][1], 0.2)
+
+    def test_detail_follows_the_sculpt(self):
+        job = self.fit(self.head)
+        cage = job.points(job.CAGE)
+        faces = self.template["levels"][1]["faces"]
+        loose = set(self.template["levels"][1]["sets"]["loose"])
+        trust = rk._doubles((0.0 if i in loose else 1.0,) for i in range(len(cage) // 3))
+        job = rk.FaceJob.detail(CORE, self.flat(self.head), self.tris, cage, rk._ints([4] * len(faces)),
+                                rk._ints(i for f in faces for i in f), trust)
+        self.assertEqual(self.run_job(job), job.DONE, job.error())
+        points, quads = rk._rows(job.points(job.PREVIEW), 3), job.quads()
+        self.assertEqual(len(quads), len(faces) * 16 * 4)
+        self.assertEqual(max(quads), len(points) - 1)
+        gap = sorted(self.gap(points, self.head))
+        self.assertLess(gap[len(gap) // 2], 0.002)
+
+    def test_bad_input_is_refused(self):
+        flat = self.flat(self.head)
+        with self.assertRaises(rk.NativeError):
+            rk.FaceJob.fit(CORE, flat, rk._ints([0, 1, 999999]))
+        with self.assertRaises(rk.NativeError):
+            rk.FaceJob.fit(CORE, rk._doubles([(0, 0, 0), (1, 0, 0), (0, float("nan"), 0)]), rk._ints([0, 1, 2]))
+        with self.assertRaises(rk.NativeError):
+            rk.FaceJob.fit(CORE, flat, self.tris, marks={999999: (0, 0, 0)})
+        job = rk.FaceJob.fit(CORE, rk._doubles([(0, 0, 0), (1, 0, 0), (0, 0, 1)]), rk._ints([0, 1, 2]))
+        self.assertEqual(self.run_job(job), job.FAILED)
+        self.assertIn(job.error(), rk.FACE_ERRORS)
+
+    def test_cancel(self):
+        job = rk.FaceJob.fit(CORE, self.flat(self.head), self.tris)
+        job.cancel()
+        self.assertEqual(self.run_job(job), job.CANCELLED)
+        job.free()
+        job.free()  # 多釋放一次也不會出事
+        rk.FaceJob.fit(CORE, self.flat(self.head), self.tris).free()  # 還在算就釋放
+
+
+class PTTest(unittest.TestCase):
+    """PT 材質：讀檔名和配對材質，不需要 Maya。"""
+
+    def test_names(self):
+        for name, want in (
+                ("chr_body_BaseColor.png", ("chr_body", "basecolor", None)),
+                ("body_Base_color.png", ("body", "basecolor", None)),
+                ("chr_body_BaseColor.1001.png", ("chr_body", "basecolor", "1001")),
+                ("body_BaseColor_Utility - sRGB - Texture.1001.exr", ("body", "basecolor", "1001")),
+                ("body_Normal_DirectX.png", ("body", "normal", None)),
+                ("body_Mixed_AO.png", ("body", "ao", None)),
+                ("body_OcclusionRoughnessMetallic.png", ("body", "orm", None)),
+                ("robot_metallic_part_Roughness_2K.png", ("robot_metallic_part", "roughness", None)),
+                ("body_World_Space_Normal.png", ("body", "unused", None)),
+                ("BaseColor.png", ("", "basecolor", None))):
+            base, channel, _, udim = rk.pt_parse_name(name)
+            self.assertEqual((base, channel, udim), want, name)
+        for name in ("screenshot.png", "body_normal_base.png", "robot_metal.png", "arm.png"):
+            self.assertIsNone(rk.pt_parse_name(name), name)
+
+    def test_match(self):
+        def material(name, linked=None):
+            return {"sg": name + "SG", "mat": name, "set": linked}
+        body, skin = material("body"), material("skin")
+        self.assertEqual(rk.pt_match_target("body", [skin, body], []), ("sg", "bodySG"))
+        self.assertEqual(rk.pt_match_target("chr_body", [skin, body], []), ("sg", "bodySG"))  # 前面多了模型檔名
+        self.assertEqual(rk.pt_match_target("x", [material("y", "x"), body], []), ("sg", "ySG"))  # 之前接過的
+        self.assertEqual(rk.pt_match_target("sword", [body], ["|grp|sword"]), ("mesh", "|grp|sword"))
+        self.assertIsNone(rk.pt_match_target("hat", [body, skin], ["|sword"]))
+
+
 class VersionTest(unittest.TestCase):
     def test_versions_match(self):
         with open(os.path.join(ROOT, "version.json"), "rb") as f:

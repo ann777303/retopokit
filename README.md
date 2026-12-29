@@ -1,6 +1,6 @@
-# RetopoKit for Maya v0.9
+# RetopoKit for Maya v0.11
 
-仿 Blender RetopoFlow 的 Maya 重拓樸工具。需要 Maya 2022 以上（Windows／Mac／Linux 都可以）。
+仿 Blender RetopoFlow 的 Maya 重拓樸工具，另外有自動做頭（FaceLoop）、拆 UV，和一鍵連接 Substance Painter 材質。需要 Maya 2022 以上（Windows／Mac／Linux 都可以）。
 
 ## 安裝
 
@@ -42,6 +42,36 @@ retopokit.show()
 | Snap | — | 把點全部貼回高模表面（例如手動拉過點之後）。 |
 | 合併重疊的點 | — | 依「合併距離」焊接太近的點。 |
 | 鏡像到 X 軸另一側 | Symmetry | 只做 +X（或 −X）半邊，最後按這個鏡像並在中線縫合。離中線比「中線吸附距離」近的點會先吸到 X=0。 |
+
+## 自動做頭（「重拓樸」分頁）
+
+選一顆雕刻好的頭，自動做出全部四邊面、有眼圈、嘴圈和耳朵的低模，可以直接拿去綁表情。原本是獨立外掛 FaceLoop。
+
+1. 先把頭「設為高模」。不想用高模的話，選頭（眼球分開的話一起選）按「用選取的」；什麼都沒選再按一次，就改回用高模。
+2. 選密度，按「自動做頭」，通常幾秒就好。計算時會看到網格慢慢貼上去，隨時可以取消。
+3. 做好的低模會成為目前的拓樸網格，可以接著用鬆弛、貼回表面、Quad Draw 修。如果已經有正在做的拓樸，就不會換掉它，要用的話按「用選取的」。
+4. 「產生細節模型」會把低模細分兩次再貼回雕刻，另存成新模型，低模先隱藏。
+
+- **五官位置不準時**：按「放上標記點」，按名稱選取標記點，用移動工具拖到正確位置（會吸附在雕刻上），再按「依標記點重算」。動漫、Q 版或造型誇張的臉通常需要這一步。
+- 眼皮、嘴唇、耳朵和脖子邊緣會自動建成選取集，綁骨架時可以直接用。
+- 頭要直立，頭髮、帽子要先分離成別的模型。「臉朝向」自動判斷錯時可以自己指定。
+- 需要 Rust 加速元件。和「使用 Rust 加速」的開關無關，裝了就能用。
+
+## PT 材質（「PT 材質」分頁）
+
+把 Substance 3D Painter 輸出的貼圖一鍵接成 Maya 材質。原本是獨立外掛「PT 材質連接」，設定和接過的材質都能沿用。
+
+1. PT 輸出時，範本選 `Arnold (AiStandard)`。
+2. 選輸出的資料夾，或把資料夾拖進分頁。
+3. 確認每組貼圖要接到哪個材質，按「一鍵連接」。
+
+- **對應模型**：PT 的貼圖組沿用模型的材質名稱，工具靠這個找到要換的材質。對不上時自己從選單選，或先選模型再接。
+- **會接的通道**：顏色、金屬、粗糙、法線、高度、發光、透明、穿透，也看得懂 ORM、Unity 的合併圖和 UDIM，色彩空間會一起設好。
+- **材質種類**：Arnold（aiStandardSurface）、OpenPBR、Maya 標準（standardSurface）。沒有 Arnold 時會自動改用 Maya 標準。
+- **法線**：Arnold 要用 OpenGL 格式。工具會判斷圖是哪一種，DirectX 會替 Arnold 算圖修正，但視窗預覽的凹凸仍會相反。
+- **高度**：有法線時預設不接，因為 PT 的法線通常已經包含高度細節。要真的改變外形就選「置換」，算圖會變慢。
+- **再按一次只會更新**，不會多出一套節點。PT 用同檔名重新輸出後，按「重新載入貼圖」就好。
+- 原本的材質會保留，改名成 `原名_old`。要還原，在 Maya 按一次 Ctrl+Z。
 
 ## 三視圖（「三視圖」分頁）
 
@@ -112,7 +142,7 @@ retopokit.show()
 - 沒有 RetopoFlow 那種畫線時的即時網格預覽，放開滑鼠才會生成。
 - PolyStrips 不會自動接上前一條帶子的末端，靠自動焊接或之後用 Quad Draw 接。
 - 鏡像只支援世界 X 軸。
-- v0.8.0 在 Maya 2026（Windows）實際測過：安裝、設高模、貼回表面、鬆弛、平均間距、方正化、Contours 切片和復原。其他功能和其他版本遇到錯誤時，請把 Script Editor 裡的紅字貼給我。
+- v0.8.0 在 Maya 2026（Windows）實際測過：安裝、設高模、貼回表面、鬆弛、平均間距、方正化、Contours 切片和復原。自動做頭和 PT 材質（v0.11.0 併進來的）只在模擬的 Maya 環境測過。其他功能和其他版本遇到錯誤時，請把 Script Editor 裡的紅字貼給我。
 
 ## 自動更新
 
@@ -124,7 +154,7 @@ retopokit.show()
 
 ## Rust 加速元件
 
-平均間距、鬆弛、貼回表面、方正化、Contours 切片這些重的運算有 Rust 版。沒裝元件、載入失敗或執行出錯時，會自動改用原本的 Python 版，功能一樣。例外是「一鍵自動拆 UV」：新的拆法只有 Rust 版，沒有元件時會改用 Maya 內建的切法。
+平均間距、鬆弛、貼回表面、方正化、Contours 切片這些重的運算有 Rust 版。沒裝元件、載入失敗或執行出錯時，會自動改用原本的 Python 版，功能一樣。例外有兩個：「一鍵自動拆 UV」新的拆法只有 Rust 版，沒有元件時會改用 Maya 內建的切法；「自動做頭」只有 Rust 版，沒有元件就不能用。
 
 貼回表面、鬆弛、平均間距用 Rust 版時，點不會跳到薄片（耳朵、衣服、髮片）的另一面。
 
@@ -135,9 +165,11 @@ retopokit.show()
 
 ### 修改 Rust 程式
 
-原始碼在 `native/src`。除了拆 UV（`unwrap.rs`、`flatten.rs`、`parts.rs`、`panels.rs`、`seams.rs`），算式和順序要和 `retopokit.py` 的 Python 版保持一樣。推上 GitHub 後會自動在三個平台編譯、比對兩版的結果，都通過才更新 `native/bin` 和 `version.json`。
+原始碼在 `native/src`。除了拆 UV（`unwrap.rs`、`flatten.rs`、`parts.rs`、`panels.rs`、`seams.rs`）和自動做頭（`face*.rs`），算式和順序要和 `retopokit.py` 的 Python 版保持一樣。推上 GitHub 後會自動在三個平台編譯、比對兩版的結果，都通過才更新 `native/bin` 和 `version.json`。
 
 `native/src/seams.bin` 是切線模型，怎麼訓練、用了哪些作者的模型寫在 `tools/uv_seams`。
+
+`native/src/face_model.bin`（臉型統計模型）和 `face_template.json`（各密度的面、標記點、選取集）是自動做頭的模板，用 MakeHuman 的 CC0 素材做的，怎麼做寫在 `tools/face_template`。
 
 改了 `native/src` 就要把 `native/Cargo.toml` 的主版號和 `retopokit.py` 的 `NATIVE_CORE` 一起加一，使用者才會拿到新元件。
 
@@ -152,4 +184,4 @@ python tests/test_native.py
 
 ## 授權
 
-介面圖示來自 [Master Icons](https://github.com/master-co/icons)（MIT），其中幾個是 Master 參考 Lucide（ISC）和 Tabler Icons（MIT）重畫的。完整授權文字在 `THIRD_PARTY_NOTICES.txt`，也附在 `retopokit.py` 檔案最後。
+介面圖示來自 [Master Icons](https://github.com/master-co/icons)（MIT），其中幾個是 Master 參考 Lucide（ISC）和 Tabler Icons（MIT）重畫的。自動做頭的模板來自 [MakeHuman](https://github.com/makehumancommunity/makehuman) 的 CC0 素材，做出來的模型沒有使用限制。完整授權文字在 `THIRD_PARTY_NOTICES.txt`，也附在 `retopokit.py` 檔案最後。

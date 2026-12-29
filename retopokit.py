@@ -15,6 +15,8 @@ RetopoKit for Maya  v0.1
   - Quad Draw ：一鍵把高模設為 Live 並開啟 Maya 內建 Quad Draw 手動補面。
   - 拆 UV     ：自動切縫、沿邊切開／縫合、展開、放鬆、排版、棋盤格檢查，
                 面板裡有即時 UV 預覽。
+  - 自動做頭  ：選雕刻好的頭，自動做出有眼圈、嘴圈和耳朵的四邊面低模（FaceLoop）。
+  - PT 材質   ：把 Substance Painter 輸出的貼圖一鍵接成 Maya 材質。
 
 用法：
     import retopokit
@@ -22,9 +24,16 @@ RetopoKit for Maya  v0.1
 """
 from __future__ import division, print_function
 
+import array
+import contextlib
+import json
 import math
 import os
+import random
 import re
+import time
+import traceback
+import uuid
 
 try:
     import maya.cmds as cmds
@@ -41,7 +50,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.10.4"
+__version__ = "0.11.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -51,6 +60,7 @@ CHECKER_STYLE_OPTVAR = "retopoKit_checkerStyle"
 CHECKER_IMAGE_OPTVAR = "retopoKit_checkerImage"
 NATIVE_OPTVAR = "retopoKit_useNative"
 NATIVE_ASKED_OPTVAR = "retopoKit_nativeAsked"
+PT_PREFS_OPTVAR = "ptLinkPrefs"  # 沿用獨立版「PT 材質連接」的名字，之前的設定不會不見
 FONT_SCALES = ((u"小", 0.9), (u"標準", 1.0), (u"大", 1.15), (u"特大", 1.3), (u"超大", 1.5))
 
 WINDOW = "retopoKitWin"
@@ -116,7 +126,7 @@ except Exception:
 # 重的運算有兩份：native/ 裡的 Rust 版，和這個檔案裡的 Python 版，結果一樣。
 # 找得到元件就用 Rust；沒有元件、載入失敗或執行出錯，都自動改用 Python。
 # 原始碼在 GitHub 的 native 資料夾，用 ctypes 載入，所以各版本的 Maya 共用同一個檔案。
-NATIVE_CORE = 6  # 要和 native/Cargo.toml 的主版號一樣
+NATIVE_CORE = 7  # 要和 native/Cargo.toml 的主版號一樣
 
 
 def native_platform():
@@ -203,7 +213,20 @@ class NativeCore(object):
                 ("rk_relax", [ptr, dbl, size, i32, i32, size, i32, size,
                               size, c.c_double], c.c_int64),
                 ("rk_unwrap", [dbl, size, i32, size, i32, size, c.c_double, c.c_int32, c.c_int32,
-                               c.c_double, dbl, i32, i32, dbl], c.c_int64)):
+                               c.c_double, dbl, i32, i32, dbl], c.c_int64),
+                ("rk_face_template", [c.POINTER(size)], ptr),
+                ("rk_face_start", [dbl, c.c_int32, i32, c.c_int32, c.c_int32, c.c_double, i32, dbl, c.c_int32,
+                                   c.c_int32], ptr),
+                ("rk_face_detail", [dbl, c.c_int32, i32, c.c_int32, dbl, c.c_int32, i32, c.c_int32, i32, c.c_int32,
+                                    dbl, c.c_int32], ptr),
+                ("rk_face_poll", [ptr, dbl, i32, i32], c.c_int32),
+                ("rk_face_count", [ptr, c.c_int32], c.c_int32),
+                ("rk_face_points", [ptr, c.c_int32, dbl, c.c_int32], c.c_int32),
+                ("rk_face_quads", [ptr, i32, c.c_int32], c.c_int32),
+                ("rk_face_info", [ptr, dbl], c.c_int32),
+                ("rk_face_error", [ptr, c.c_char_p, c.c_int32], c.c_int32),
+                ("rk_face_cancel", [ptr], None),
+                ("rk_face_free", [ptr], None)):
             fn = getattr(lib, name)
             fn.argtypes = args
             fn.restype = res
@@ -248,6 +271,13 @@ class NativeCore(object):
             raise NativeError(u"unwrap")
         return _rows(uv, 2), list(chart), n, mean[0], list(part)
 
+    def face_template(self):
+        """自動做頭的模板：每種密度的面和選取集、標記點在哪些頂點。"""
+        import ctypes as c
+        n = c.c_size_t()
+        data = self.lib.rk_face_template(c.byref(n))
+        return json.loads(c.string_at(data, n.value).decode("ascii"))
+
 
 class NativeSurface(object):
     """高模在 Rust 那邊的副本：找最近點、切片。"""
@@ -289,6 +319,76 @@ class NativeSurface(object):
             self.cap = count
         k, p = _rows(keys[:count * 4], 2), _rows(pts[:count * 6], 3)
         return [(k[i], p[i], k[i + 1], p[i + 1]) for i in range(0, count * 2, 2)]
+
+
+class FaceJob(object):
+    """自動做頭的一次計算，在元件自己的執行緒跑，介面用 poll 問進度。點都是攤平的 x, y, z。"""
+
+    RUNNING, DONE, FAILED, CANCELLED = range(4)
+    PREVIEW, CAGE, FULL, QUADS = range(4)
+
+    def __init__(self, core, handle):
+        self.lib = core.lib
+        self.handle = handle
+        if not handle:
+            raise NativeError(u"讀不懂這個模型的資料")
+
+    @classmethod
+    def fit(cls, core, points, tris, level=1, yaw=None, marks=None, symmetry=0):
+        """points 是 array('d')，tris 是 array('i')，marks 是 {模板頂點: (x, y, z)}。
+        yaw 是臉朝哪邊（弧度），None 就自動找；symmetry：0 自動判斷、1 強制對稱、2 保留左右差異。"""
+        ids = _ints(sorted(marks or {}))
+        pos = _doubles([marks[i] for i in ids])
+        return cls(core, core.lib.rk_face_start(
+            _ptr(points), len(points) // 3, _ptr(tris), len(tris) // 3, level,
+            float("nan") if yaw is None else yaw, _ptr(ids), _ptr(pos), len(ids), symmetry))
+
+    @classmethod
+    def detail(cls, core, points, tris, cage, counts, connects, trust, levels=2):
+        """把低模細分 levels 次，再貼到雕刻上。"""
+        return cls(core, core.lib.rk_face_detail(
+            _ptr(points), len(points) // 3, _ptr(tris), len(tris) // 3, _ptr(cage), len(cage) // 3,
+            _ptr(counts), len(counts), _ptr(connects), len(connects), _ptr(trust), levels))
+
+    def poll(self):
+        """(狀態, 完成比例, 第幾步, 預覽的編號)。編號變了才需要重畫預覽。"""
+        import ctypes as c
+        done, step, serial = c.c_double(), c.c_int32(), c.c_int32()
+        state = self.lib.rk_face_poll(self.handle, c.byref(done), c.byref(step), c.byref(serial))
+        return state, done.value, step.value, serial.value
+
+    def points(self, what):
+        n = self.lib.rk_face_count(self.handle, what)
+        out = _doubles([(0.0,)]) * (n * 3)
+        return out[:min(n, self.lib.rk_face_points(self.handle, what, _ptr(out), n)) * 3]
+
+    def quads(self):
+        n = self.lib.rk_face_count(self.handle, self.QUADS)
+        out = _ints([0]) * (n * 4)
+        self.lib.rk_face_quads(self.handle, _ptr(out), n)
+        return out
+
+    def info(self):
+        a = _doubles([(0.0,) * 4])
+        self.lib.rk_face_info(self.handle, _ptr(a))
+        return {"symmetric": bool(a[0]), "unsure": bool(a[1]), "scale": a[2], "yaw": a[3]}
+
+    def error(self):
+        import ctypes
+        buf = ctypes.create_string_buffer(64)
+        n = self.lib.rk_face_error(self.handle, buf, len(buf))
+        return buf.raw[:n].decode("ascii", "replace")
+
+    def cancel(self):
+        self.lib.rk_face_cancel(self.handle)
+
+    def free(self):
+        """還在算就先取消，等執行緒停下來再釋放。"""
+        if self.handle:
+            self.lib.rk_face_free(self.handle)
+            self.handle = None
+
+    __del__ = free
 
 
 _NATIVE = {"core": None, "error": u"", "enabled": True}
@@ -2305,7 +2405,7 @@ def _set_auto_check(value):
 def native_status():
     """給介面看的一句話。"""
     if not _NATIVE["core"]:
-        return u"未使用：%s。目前用 Python 計算會比較慢，一鍵拆 UV 用的是 Maya 內建的切法。" % _NATIVE["error"]
+        return u"未使用：%s。目前用 Python 計算會比較慢，一鍵拆 UV 用的是 Maya 內建的切法，自動做頭不能用。" % _NATIVE["error"]
     if not _NATIVE["enabled"]:
         return u"已安裝，但關閉中。目前用 Python 計算。"
     return u"使用中。"
@@ -2380,8 +2480,8 @@ def _offer_native(info):
     ans = cmds.confirmDialog(
         title=u"RetopoKit", button=[u"安裝", u"之後再說"], defaultButton=u"安裝",
         cancelButton=u"之後再說", dismissString=u"之後再說",
-        message=u"要安裝 Rust 加速元件嗎？（約 %d KB）\n\n新的「一鍵自動拆 UV」需要它，沒裝會用 Maya 內建的切法。"
-                u"平均間距、鬆弛、貼回表面也會快很多。" % (entry.get("size", 0) // 1024))
+        message=u"要安裝 Rust 加速元件嗎？（約 %.1f MB）\n\n「自動做頭」和新的「一鍵自動拆 UV」需要它，沒裝就不能自動做頭，拆 UV 會用 Maya 內建的切法。"
+                u"平均間距、鬆弛、貼回表面也會快很多。" % (entry.get("size", 0) / 1048576.0))
     if ans == u"安裝":
         _native_install_clicked(info)
 
@@ -4070,6 +4170,1088 @@ def uv_stats(us, vs, counts, ids):
 
 
 # ---------------------------------------------------------------------------
+# 自動做頭（FaceLoop）
+# ---------------------------------------------------------------------------
+# 把一顆已經布好線的頭（模板）變形、貼到雕刻上。運算在 Rust 元件的另一條執行緒跑，
+# 介面定時問進度。只有 Rust 版，沒有元件時不能用。
+# 元件裡的座標是 Z 朝上、臉朝 -Y，讀寫場景時在這裡換算。
+FACE_MARK_GRP = "FaceLoop_marks"
+FACE_STEPS = {1: u"尋找頭部的位置和方向", 2: u"對齊五官和臉型", 3: u"鋪設眼圈、嘴圈和耳朵", 4: u"貼到雕刻表面"}
+FACE_DENSITY = (u"低，約 900 面", u"中，約 1400 面", u"高，約 2000 面", u"最高，約 3200 面")
+FACE_SYMMETRY = (u"自動判斷", u"強制對稱", u"保留左右差異")
+FACE_YAW = (None, 0.0, math.pi / 2, math.pi, -math.pi / 2)  # 臉朝向選單：自動、前、右、後、左
+FACE_MIN_FACES = 1000
+FACE_ERRORS = {
+    "small": u"面數太少，這裡需要高面數的雕刻頭部",
+    "inside": u"讀不到模型的外表面，請檢查法線方向",
+    "nohead": u"找不到頭部。確認頭是直立的，並把頭髮、帽子分離成別的模型，或改用標記點",
+    "loosepoints": u"模型裡有沒連到任何面的頂點，請先執行 Mesh > Cleanup",
+    "crash": u"計算中斷，請把模型的狀況告訴我",
+}
+FACE_MARK_PAIRS = (("eye_in", u"內眼角"), ("eye_out", u"外眼角"), ("mouth", u"嘴角"),
+                   ("ear_top", u"耳朵上緣"), ("ear_low", u"耳垂"))
+FACE_SETS = ("eyelid_L", "eyelid_R", "lips", "ears", "neck_edge")
+_FACE = {"template": None}
+
+
+def face_ready():
+    """自動做頭只看元件在不在，和「使用 Rust 加速」的開關無關（沒有 Python 版可以換）。"""
+    return _NATIVE["core"] is not None
+
+
+def face_template():
+    """模板的面、標記點和選取集。存在 Rust 元件裡，第一次用才讀。"""
+    if _FACE["template"] is None:
+        _FACE["template"] = _NATIVE["core"].face_template()
+    return _FACE["template"]
+
+
+@contextlib.contextmanager
+def _no_undo():
+    """暫時的東西（預覽）不要進復原紀錄。"""
+    on = cmds.undoInfo(q=True, state=True)
+    cmds.undoInfo(stateWithoutFlush=False)
+    try:
+        yield
+    finally:
+        cmds.undoInfo(stateWithoutFlush=on)
+
+
+@contextlib.contextmanager
+def _one_undo(name):
+    cmds.undoInfo(openChunk=True, chunkName=name)
+    try:
+        yield
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
+# -- 座標 ---------------------------------------------------------------------
+def _y_up():
+    return cmds.upAxis(q=True, axis=True) == "y"
+
+
+def _to_face_space(p, yup):
+    return (p[0], -p[2], p[1]) if yup else (p[0], p[1], p[2])
+
+
+def _from_face_space(flat, yup):
+    if yup:
+        return om.MPointArray([om.MPoint(flat[i], flat[i + 2], -flat[i + 1]) for i in range(0, len(flat), 3)])
+    return om.MPointArray([om.MPoint(flat[i], flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3)])
+
+
+# -- 讀場景 -------------------------------------------------------------------
+def _mesh_shapes(nodes):
+    if not nodes:
+        return []
+    return cmds.ls(nodes, dag=True, type="mesh", noIntermediate=True, long=True) or []
+
+
+def _short(node):
+    return node.split("|")[-1].split(":")[-1]
+
+
+def _uuids(nodes):
+    return cmds.ls(nodes, uuid=True) or []
+
+
+def _from_uuids(ids):
+    """改過名字、換過群組也找得到；已經刪掉的就略過。"""
+    return [n for i in ids for n in (cmds.ls(i, long=True) or [])]
+
+
+def _face_count(nodes):
+    return sum(om.MFnMesh(_dag(s)).numPolygons for s in _mesh_shapes(nodes))
+
+
+def face_selected():
+    """選取的網格（選到點、面也算），回傳 transform 的完整路徑。"""
+    found = []
+    for s in _mesh_shapes(cmds.ls(selection=True, objectsOnly=True, long=True) or []):
+        t = cmds.listRelatives(s, parent=True, fullPath=True)[0]
+        if t not in found:
+            found.append(t)
+    return found
+
+
+def face_read_sculpt(nodes):
+    """把幾個網格合成一份點和三角形（世界座標）。眼球分開的雕刻也能一起讀。"""
+    yup = _y_up()
+    pts, tris = array.array("d"), array.array("i")
+    for s in _mesh_shapes(nodes):
+        path = _dag(s)
+        fn = om.MFnMesh(path)
+        if not fn.numPolygons:
+            continue
+        base = len(pts) // 3
+        world = fn.getPoints(om.MSpace.kWorld)
+        if yup:  # 雕刻常常上百萬點，這裡不能一點一點呼叫函式
+            pts.extend(c for p in world for c in (p.x, -p.z, p.y))
+        else:
+            pts.extend(c for p in world for c in (p.x, p.y, p.z))
+        ids = fn.getTriangles()[1]
+        if path.inclusiveMatrix().det3x3() < 0:  # 用負縮放鏡像的物件，面的方向是反的
+            ids = [ids[i + k] for i in range(0, len(ids), 3) for k in (0, 2, 1)]
+        tris.extend(i + base for i in ids)
+    return pts, tris
+
+
+def face_read_cage(node):
+    """一個網格的點、每面幾個角、面的頂點，給細節模型用。"""
+    yup = _y_up()
+    fn = om.MFnMesh(_dag(_mesh_shapes([node])[0]))
+    pts = array.array("d", (c for p in fn.getPoints(om.MSpace.kWorld) for c in _to_face_space((p.x, p.y, p.z), yup)))
+    counts, connects = fn.getVertices()
+    return pts, array.array("i", counts), array.array("i", connects)
+
+
+# -- 建網格 -------------------------------------------------------------------
+def _new_mesh(points, counts, connects, name):
+    obj = om.MFnMesh().create(points, counts, connects)
+    node = cmds.rename(om.MFnDagNode(obj).fullPathName(), name)
+    node = cmds.ls(node, long=True)[0]
+    cmds.sets(_mesh_shapes([node]), edit=True, forceElement="initialShadingGroup")
+    return node
+
+
+def _undoable_mesh(points, counts, connects, name, sg):
+    """API 建的網格不能復原，所以先偷偷建一份，再用指令複製出可以復原的那份。"""
+    with _no_undo():
+        temp = _new_mesh(points, counts, connects, "faceloop_temp")
+    try:
+        node = cmds.ls(cmds.duplicate(temp, name=name)[0], long=True)[0]
+        cmds.sets(_mesh_shapes([node]), edit=True, forceElement=sg)
+        cmds.polySoftEdge(node, angle=180, constructionHistory=False)
+        cmds.xform(node, centerPivots=True)
+    finally:
+        with _no_undo():
+            cmds.delete(temp)
+    return node
+
+
+def _next_name(base):
+    n = 1
+    while cmds.objExists("%s%d" % (base, n)):
+        n += 1
+    return "%s%d" % (base, n)
+
+
+class FacePreview(object):
+    """計算時顯示的網格，不進復原紀錄。"""
+
+    def __init__(self, level):
+        self.faces = face_template()["levels"][level]["faces"]
+        self.uuid = None
+        self.yup = _y_up()
+
+    def node(self):
+        found = _from_uuids([self.uuid]) if self.uuid else []
+        return found[0] if found else None
+
+    def update(self, flat):
+        """回傳 False 表示預覽被刪掉，或已經換了場景。"""
+        pts = _from_face_space(flat, self.yup)
+        with _no_undo():
+            if self.uuid is None:
+                node = _new_mesh(pts, [4] * len(self.faces), [i for f in self.faces for i in f], "faceloop_preview")
+                self.uuid = _uuids(node)[0]
+                cmds.select(node)  # 選著才看得到線框
+            else:
+                node = self.node()
+                if node is None:
+                    return False
+                fn = om.MFnMesh(_dag(_mesh_shapes([node])[0]))
+                fn.setPoints(pts, om.MSpace.kObject)
+                fn.updateSurface()
+        cmds.refresh(currentView=True)
+        return True
+
+    def remove(self):
+        node = self.node()
+        if node:
+            with _no_undo():
+                cmds.delete(node)
+        self.uuid = None
+
+
+def _set_text(node, attr, value):
+    if not cmds.attributeQuery(attr, node=node, exists=True):
+        cmds.addAttr(node, longName=attr, dataType="string")
+    cmds.setAttr(node + "." + attr, value, type="string")
+
+
+def _get_text(node, attr):
+    if node and cmds.objExists(node) and cmds.attributeQuery(attr, node=node, exists=True):
+        return cmds.getAttr(node + "." + attr)
+    return None
+
+
+def face_commit(cage, full, level, sources, previous=()):
+    """把算好的低模放進場景，一次 Ctrl+Z 就能還原。previous 是上一次做的低模（重算時換成新的）。"""
+    t = face_template()
+    lod = t["levels"][level]
+    yup = _y_up()
+    with _one_undo("FaceLoop"):
+        node = _undoable_mesh(_from_face_space(cage, yup), [4] * len(lod["faces"]), [i for f in lod["faces"] for i in f],
+                              _next_name(_short(sources[0]) + "_retopo"), _ensure_material())
+        name = _short(node)
+        groups = [cmds.sets(["%s.vtx[%d]" % (node, i) for i in lod["sets"][key]], name="%s_%s" % (name, key))
+                  for key in FACE_SETS if lod["sets"][key]]
+        if groups:
+            cmds.sets(groups, name=name + "_faceloopSets")
+        full = _from_face_space(full, yup)
+        _set_text(node, "faceloopMarks", json.dumps(
+            dict((k, [full[i].x, full[i].y, full[i].z]) for k, i in t["marks"].items())))
+        _set_text(node, "faceloopLevel", str(level))
+        cmds.select(node)
+    # 沒有正在做的拓樸（或就是上一次做的頭），就直接接著用鬆弛、貼回表面這些工具修
+    if not _retopo_exists() or cmds.ls(STATE.retopo, long=True)[0] in previous:
+        STATE.retopo = STATE.retopo_name = cmds.ls(node)[0]
+        STATE.last_ring = None
+        _notify("status")
+    return node
+
+
+def face_trust(node, count, counts, connects):
+    """每個點 1 或 0；0 的點（眼皮、嘴唇內側）不要貼到雕刻，跟著鄰居走。"""
+    level = _get_text(node, "faceloopLevel")
+    if level is not None:
+        lod = face_template()["levels"][int(level)]
+        if lod["count"] == count:
+            loose = set(lod["sets"]["loose"])
+            return array.array("d", (0.0 if i in loose else 1.0 for i in range(count)))
+    # 布線改過就認不出來了：放開開口邊和它的下一圈
+    seen, at = {}, 0
+    for c in counts:
+        f = connects[at:at + c]
+        at += c
+        for k in range(c):
+            e = (min(f[k], f[k - 1]), max(f[k], f[k - 1]))
+            seen[e] = seen.get(e, 0) + 1
+    border = set(i for e, n in seen.items() if n == 1 for i in e)
+    ring = set(i for e in seen if e[0] in border or e[1] in border for i in e)
+    return array.array("d", (0.0 if i in ring else 1.0 for i in range(count)))
+
+
+def face_commit_detail(flat, quads, cage):
+    with _one_undo("FaceLoop detail"):
+        node = _undoable_mesh(_from_face_space(flat, _y_up()), [4] * (len(quads) // 4), list(quads),
+                              _next_name(_short(cage) + "_detail"), "initialShadingGroup")
+        cmds.hide(cage)
+        cmds.select(node)
+    return node
+
+
+# -- 標記點 -------------------------------------------------------------------
+def face_marks():
+    """場景裡的標記點：{名字: 定位點}。"""
+    out = {}
+    if face_ready() and cmds.objExists(FACE_MARK_GRP):
+        for n in cmds.listRelatives(FACE_MARK_GRP, children=True, fullPath=True) or []:
+            key = _get_text(n, "faceloopMark")
+            if key in face_template()["marks"]:
+                out[key] = n
+    return out
+
+
+def _guess_marks(box):
+    """還沒算過時，依模型的外框猜大概的位置，讓人從那裡開始拖。"""
+    t = face_template()
+    yup = _y_up()
+    a, b = _to_face_space(box[:3], yup), _to_face_space(box[3:], yup)
+    lo, hi = [min(x) for x in zip(a, b)], [max(x) for x in zip(a, b)]
+    tlo, thi = t["bounds"]
+    k = (hi[2] - lo[2]) / (thi[2] - tlo[2])
+    flat = [(t["guess"][name][i] - (tlo[i] + thi[i]) / 2.0) * k + (lo[i] + hi[i]) / 2.0
+            for name in t["marks"] for i in range(3)]
+    return dict((name, [p.x, p.y, p.z]) for name, p in zip(t["marks"], _from_face_space(flat, yup)))
+
+
+def face_show_marks(sources, result):
+    """在五官位置放定位點，拖動時會吸附在雕刻上。"""
+    box = cmds.exactWorldBoundingBox(sources)
+    stored = _get_text(result, "faceloopMarks")
+    where = json.loads(stored) if stored else _guess_marks(box)
+    size = max(box[3] - box[0], box[4] - box[1], box[5] - box[2]) * 0.02
+    with _one_undo("FaceLoop markers"):
+        face_clear_marks()
+        group = cmds.group(empty=True, name=FACE_MARK_GRP)
+        for name, p in where.items():
+            loc = cmds.parent(cmds.spaceLocator(name="FL_" + name.replace(".", "_"))[0], group)[0]
+            loc = cmds.ls(loc, long=True)[0]
+            shape = cmds.listRelatives(loc, shapes=True, fullPath=True)[0]
+            for ax in "XYZ":
+                cmds.setAttr(shape + ".localScale" + ax, size)
+            cmds.setAttr(shape + ".overrideEnabled", True)
+            cmds.setAttr(shape + ".overrideColor", {"L": 6, "R": 13}.get(name[-1], 17))  # 左藍、右紅、中間黃
+            cmds.xform(loc, worldSpace=True, translation=p)
+            _set_text(loc, "faceloopMark", name)
+        cmds.select(clear=True)
+    shapes = _mesh_shapes(sources)
+    if shapes:
+        cmds.makeLive(max(shapes, key=lambda s: om.MFnMesh(_dag(s)).numPolygons))
+
+
+def face_clear_marks():
+    if cmds.objExists(FACE_MARK_GRP):
+        cmds.delete(FACE_MARK_GRP)
+
+
+def face_read_marks():
+    yup = _y_up()
+    ids = face_template()["marks"]
+    return dict((ids[k], _to_face_space(cmds.xform(n, q=True, worldSpace=True, translation=True), yup))
+                for k, n in face_marks().items())
+
+
+def face_pick_mark(name):
+    n = face_marks().get(name)
+    if n:
+        cmds.select(n)
+        cmds.setToolTo("moveSuperContext")
+    return bool(n)
+
+
+def face_toggle_visible(nodes):
+    """顯示或隱藏雕刻，回傳新的狀態。"""
+    on = not all(cmds.getAttr(n + ".visibility") for n in nodes)
+    for n in nodes:
+        cmds.setAttr(n + ".visibility", on)
+    return on
+
+
+def _face_stop(run):
+    """停掉計算、拿掉預覽。介面被刪除時也會呼叫，所以這裡不能碰任何 Qt 物件。"""
+    job, preview = run["job"], run["preview"]
+    run["job"] = run["preview"] = None
+    if job:
+        job.free()
+    if preview:
+        try:
+            preview.remove()
+        except Exception:  # Maya 正在關閉或開新場景
+            pass
+
+
+# ---------------------------------------------------------------------------
+# PT 材質（Substance 3D Painter）
+# ---------------------------------------------------------------------------
+# 讀 PT 輸出的檔名，配對場景裡的材質或模型，再把貼圖接好。
+# 接出來的節點都有 ptLink 開頭的屬性，再按一次只會更新，不會多出一套。
+
+# -- 讀檔名 -------------------------------------------------------------------
+PT_IMAGE_EXT = {".png", ".tif", ".tiff", ".tga", ".jpg", ".jpeg", ".exr", ".bmp"}
+PT_SKIP_DIRS = {".mayaswatches", "autosave", "__pycache__"}
+PT_MAX_DEPTH = 3
+PT_MAX_FILES = 5000
+
+PT_LABEL = {
+    "basecolor": u"顏色", "metalness": u"金屬", "roughness": u"粗糙", "glossiness": u"光澤",
+    "normal": u"法線", "height": u"高度", "emissive": u"發光", "opacity": u"透明",
+    "ao": u"AO", "transmission": u"穿透", "orm": u"ORM 合併圖",
+    "unitymask": u"Unity 金屬＋光滑", "maskmap": u"Unity Mask Map",
+}
+
+_PT_SEP = r"[ _\-]?"
+# 順序重要：長的、會被短的誤認的放前面
+_PT_PATTERNS = [
+    ("unused", r"world{0}space{0}normals?|bent{0}normals?|coat{0}(?:opacity|roughness|colou?r|normal|ior|specular{0}level)"
+               r"|sheen{0}(?:opacity|roughness|colou?r)|scattering(?:{0}(?:colou?r|distance|scale))?|absorption{0}colou?r"
+               r"|specular{0}(?:level|edge{0}colou?r|colou?r)|specular|anisotropy{0}(?:level|angle)|curvature|thickness|position"),
+    ("orm", r"occlusion{0}roughness{0}metal(?:lic|ness)|metal(?:lic|ness){0}roughness|orm"),
+    ("maskmap", r"mask{0}map"),
+    ("unitymask", r"metal(?:lic|ness){0}(?:smoothness|gloss(?:iness)?)"),
+    ("basecolor", r"base{0}colou?r|base{0}map|albedo(?:{0}transparency)?|diffuse(?:{0}colou?r)?|colou?r"),
+    ("ao", r"(?:mixed{0})?ao|ambient{0}occlusion|occlusion"),
+    ("metalness", r"metalness|metallic"),
+    ("roughness", r"roughness|rough"),
+    ("glossiness", r"glossiness|gloss|smoothness"),
+    ("normal", r"normal(?:{0}(?:map|opengl|directx|ogl|gl|dx))?|nrm"),
+    ("height", r"height|displacement|disp"),
+    ("emissive", r"emissive(?:{0}colou?r)?|emission(?:{0}colou?r)?"),
+    ("opacity", r"opacity|alpha|transparency"),
+    ("transmission", r"transmissive|transmission|translucency"),
+]
+_PT_CHANNEL_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?:" + "|".join("(?P<%s>%s)" % (k, p.replace("{0}", _PT_SEP)) for k, p in _PT_PATTERNS)
+    + r")(?![0-9A-Za-z])", re.I)
+_PT_UDIM_RE = re.compile(r"[._\- ](1[0-9]{3})$")
+# 通道名稱後面允許出現的字：色彩空間、解析度、位元深度、法線格式
+_PT_TAIL_WORDS = set("utility srgb raw texture aces acescg aces2065 linear lin rec rec709 scene data tx encoded input "
+                  "generic ap1 opengl directx ogl gl dx map".split())
+_PT_TAIL_NUM = re.compile(r"^(?:\d{1,4}|\d{1,2}k|\d{1,2}bits?|v\d+)$")
+
+
+class PTTexture(object):
+    """一張貼圖（UDIM 時是一組）。"""
+
+    def __init__(self, channel, path, tag, ext):
+        self.channel, self.path, self.tag, self.ext = channel, path, tag, ext
+        self.tiles = {}            # udim -> path
+        self.mtime = 0
+
+    @property
+    def is_udim(self):
+        return bool(self.tiles)
+
+    @property
+    def normal_hint(self):
+        words = set(re.split(r"[^0-9a-z]+", self.tag))
+        if words & {"directx", "dx", "normaldirectx", "normaldx"}:
+            return "directx"
+        if words & {"opengl", "ogl", "gl", "normalopengl", "normalogl", "normalgl"}:
+            return "opengl"
+        return None
+
+
+class PTTextureSet(object):
+    def __init__(self, name, folder):
+        self.name, self.folder = name, folder
+        self.maps = {}             # channel -> Texture
+        self.unused = []           # 認得但不會接的通道檔名
+
+    @property
+    def mtime(self):
+        return max(t.mtime for t in self.maps.values())
+
+    @property
+    def udim_count(self):
+        return max([len(t.tiles) for t in self.maps.values()] or [0])
+
+
+def pt_parse_name(filename):
+    """回傳 (貼圖組名稱, 通道, 標記字串, udim)；認不出來回傳 None。"""
+    stem, _ = os.path.splitext(filename)
+    udim = None
+    m = _PT_UDIM_RE.search(stem)
+    if m:
+        udim, stem = m.group(1), stem[:m.start()]
+    for hit in reversed(list(_PT_CHANNEL_RE.finditer(stem))):
+        tail = stem[hit.end():].lower()
+        words = [w for w in re.split(r"[^0-9a-z]+", tail) if w]
+        if all(w in _PT_TAIL_WORDS or _PT_TAIL_NUM.match(w) for w in words):
+            name = stem[:hit.start()].strip(" _-.")
+            return name, hit.lastgroup, (hit.group(0) + " " + tail).lower(), udim
+    return None
+
+
+def pt_scan_folder(root):
+    """掃描資料夾，回傳 ([TextureSet], [認不出來的檔名])。"""
+    root = os.path.abspath(root)
+    found, unknown, count = {}, [], 0
+    for folder, dirs, files in os.walk(root):
+        depth = os.path.relpath(folder, root).count(os.sep) + (folder != root)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in PT_SKIP_DIRS) \
+            if depth < PT_MAX_DEPTH else []
+        for f in sorted(files):
+            ext = os.path.splitext(f)[1].lower()
+            if ext not in PT_IMAGE_EXT or f.startswith("."):
+                continue
+            count += 1
+            if count > PT_MAX_FILES:
+                break
+            parsed = pt_parse_name(f)
+            if not parsed:
+                unknown.append(f)
+                continue
+            name, channel, tag, udim = parsed
+            name = name or os.path.basename(folder)
+            ts = found.setdefault((folder, name.lower()), PTTextureSet(name, folder.replace("\\", "/")))
+            if channel == "unused":
+                ts.unused.append(f)
+                continue
+            path = os.path.join(folder, f).replace("\\", "/")
+            # 同一通道可能有好幾種版本（png/exr、GL/DX），先分開收
+            tex = ts.maps.setdefault(channel, {}).setdefault((ext, tag), PTTexture(channel, path, tag, ext))
+            if udim:
+                tex.tiles[udim] = path
+            tex.mtime = max(tex.mtime, os.path.getmtime(path))
+    sets = []
+    for ts in found.values():
+        chosen = {}
+        for channel, variants in ts.maps.items():
+            # 法線優先用 OpenGL；其他取最新輸出的
+            tex = max(variants.values(), key=lambda t: (t.normal_hint == "opengl", t.mtime))
+            if tex.tiles:
+                if list(tex.tiles) == ["1024"]:      # 檔名結尾是解析度，不是 UDIM
+                    tex.tiles = {}
+                else:
+                    tex.path = tex.tiles[min(tex.tiles)]
+            chosen[channel] = tex
+        ts.maps = chosen
+        if chosen:
+            sets.append(ts)
+    sets.sort(key=lambda s: (s.name.lower(), s.folder))
+    return sets, unknown
+
+
+def pt_normal_format(path, samples=40000):
+    """看像素判斷法線貼圖是 OpenGL 還是 DirectX；看不出來回傳 None。
+
+    高度變化產生的法線，X 往下的變化和 Y 往右的變化必須互相抵銷（旋度為 0）。
+    綠色通道方向反了，兩者的正負關係就會跟著反過來。
+    """
+    img = QtGui.QImage(path)
+    if img.isNull() or img.width() < 8 or img.height() < 8:
+        return None
+    img = img.convertToFormat(QtGui.QImage.Format_RGB888)
+    w, h, stride = img.width(), img.height(), img.bytesPerLine()
+    data = bytes(img.constBits())
+    rnd = random.Random(7)
+
+    def slope(x, y, c):
+        i = y * stride + x * 3
+        z = max(data[i + 2] / 127.5 - 1.0, 0.1)
+        return -(data[i + c] / 127.5 - 1.0) / z
+
+    ab = aa = bb = 0.0
+    for _ in range(samples):
+        x, y = rnd.randrange(1, w - 1), rnd.randrange(1, h - 1)
+        a = slope(x, y + 1, 0) - slope(x, y - 1, 0)
+        b = slope(x + 1, y, 1) - slope(x - 1, y, 1)
+        if abs(a) > 1.0 or abs(b) > 1.0:            # UV 邊界
+            continue
+        ab += a * b
+        aa += a * a
+        bb += b * b
+    if aa < 1e-3 or bb < 1e-3:
+        return None
+    r = ab / (aa * bb) ** 0.5
+    if abs(r) < 0.12:
+        return None
+    return "opengl" if r < 0 else "directx"
+
+
+# -- 對應場景裡的材質和模型 ---------------------------------------------------
+def _pt_norm(name):
+    return re.sub(r"[^0-9a-z]+", "_", name.split(":")[-1].lower()).strip("_")
+
+
+def _pt_leaf(node):
+    return node.split("|")[-1].split(":")[-1]
+
+
+def _pt_first(items):
+    return items[0] if items else None
+
+
+def pt_scene_materials():
+    """場景裡有指定到模型的材質：[{sg, mat, set}]，不含 Maya 預設材質。"""
+    out = []
+    for sg in cmds.ls(type="shadingEngine") or []:
+        if sg in ("initialShadingGroup", "initialParticleSE"):
+            continue
+        mat = _pt_first(cmds.listConnections(sg + ".surfaceShader", source=True, destination=False))
+        linked = _pt_get(sg, "ptLinkSet")
+        if mat and (cmds.sets(sg, query=True) or linked):
+            out.append({"sg": sg, "mat": mat, "set": linked})
+    return out
+
+
+def pt_scene_meshes():
+    shapes = cmds.ls(type="mesh", noIntermediate=True, long=True) or []
+    return sorted(set(cmds.listRelatives(shapes, parent=True, fullPath=True) or [])) if shapes else []
+
+
+def pt_mesh_items(nodes):
+    """把選取的東西換成可以指定材質的項目：面保持原樣，物件和群組換成底下的網格。"""
+    out = []
+    for n in nodes:
+        if ".f[" in n:
+            out.append(n)
+        elif "." in n:
+            continue
+        elif cmds.nodeType(n) == "mesh":
+            out.append(n)
+        else:
+            out += cmds.listRelatives(n, allDescendents=True, type="mesh", noIntermediate=True, fullPath=True) or []
+    return out
+
+
+def pt_match_target(set_name, materials, meshes):
+    """替貼圖組找對應：之前接過的 → 同名材質 → 同名模型。找不到回傳 None。"""
+    for m in materials:
+        if m["set"] == set_name:
+            return ("sg", m["sg"])
+    key = _pt_norm(set_name)
+    if not key:
+        return None
+
+    def best(pairs):
+        exact = [v for n, v in pairs if n == key]
+        if exact:
+            return exact[0] if len(set(exact)) == 1 else None
+        # PT 常見檔名是「模型檔名_貼圖組名稱」
+        tails = sorted(((len(n), v) for n, v in pairs if n and key.endswith("_" + n)), reverse=True)
+        return tails[0][1] if tails and (len(tails) == 1 or tails[0][0] > tails[1][0]
+                                         or tails[0][1] == tails[1][1]) else None
+
+    free = [m for m in materials if not m["set"]]
+    # OBJ 匯出時 PT 拿到的是 shading group 的名字，所以兩種都比
+    sg = best([(_pt_norm(m["mat"]), m["sg"]) for m in free] + [(_pt_norm(m["sg"]), m["sg"]) for m in free])
+    if sg:
+        return ("sg", sg)
+    mesh = best([(_pt_norm(_pt_leaf(t)), t) for t in meshes])
+    return ("mesh", mesh) if mesh else None
+
+
+# -- 接節點 -------------------------------------------------------------------
+PT_MATERIALS = [
+    ("aiStandardSurface", u"Arnold（aiStandardSurface）"),
+    ("openPBRSurface", u"OpenPBR（openPBRSurface）"),
+    ("standardSurface", u"Maya 標準（standardSurface）"),
+]
+_PT_STD = {
+    "basecolor": "baseColor", "metalness": "metalness", "roughness": "specularRoughness",
+    "normal": "normalCamera", "emissive": "emissionColor", "opacity": "opacity",
+    "transmission": "transmission", "_set": {"base": 1.0}, "_emit": ("emission", 1.0),
+}
+PT_ATTRS = {
+    "aiStandardSurface": _PT_STD,
+    "standardSurface": _PT_STD,
+    "openPBRSurface": {
+        "basecolor": "baseColor", "metalness": "baseMetalness", "roughness": "specularRoughness",
+        "normal": "normalCamera", "emissive": "emissionColor", "opacity": "geometryOpacity",
+        "transmission": "transmissionWeight", "_set": {"baseWeight": 1.0},
+        # Arnold 以 1000 nits 對應 Standard Surface 的 emission = 1
+        "_emit": ("emissionLuminance", 1000.0),
+    },
+}
+_PT_PLACE2D = ("coverage translateFrame rotateFrame mirrorU mirrorV stagger wrapU wrapV repeatUV offset rotateUV "
+            "noiseUV vertexUvOne vertexUvTwo vertexUvThree vertexCameraOne").split()
+PT_SPACES = {
+    "srgb": ["sRGB", "sRGB Encoded Rec.709 (sRGB)", "Utility - sRGB - Texture", "sRGB - Texture", "srgb_tx"],
+    "raw": ["Raw", "Utility - Raw", "raw", "Data"],
+    "linear": ["scene-linear Rec.709-sRGB", "scene-linear Rec. 709-sRGB", "Linear Rec.709 (sRGB)",
+               "Utility - Linear - sRGB", "lin_srgb"],
+    "acescg": ["ACEScg", "ACES - ACEScg"],
+}
+PT_DEFAULTS = {"material": "aiStandardSurface", "normal": "auto", "height": "auto", "height_scale": 0.1, "ao": False}
+
+
+def _pt_has(node, attr):
+    return bool(cmds.attributeQuery(attr, node=node, exists=True))
+
+
+def _pt_get(node, attr):
+    return cmds.getAttr(node + "." + attr) if _pt_has(node, attr) else None
+
+
+def _pt_set(node, attr, value):
+    """有這個屬性才設，回傳有沒有設成功。"""
+    if not _pt_has(node, attr):
+        return False
+    if isinstance(value, str):
+        cmds.setAttr(node + "." + attr, value, type="string")
+    else:
+        cmds.setAttr(node + "." + attr, value)
+    return True
+
+
+def _pt_tag(node, **values):
+    for attr, value in values.items():
+        if not _pt_has(node, attr):
+            cmds.addAttr(node, longName=attr, dataType="string")
+        cmds.setAttr(node + "." + attr, value, type="string")
+
+
+def _pt_node_name(text, suffix=""):
+    base = re.sub(r"[^0-9A-Za-z_]+", "_", text).strip("_") or "ptMaterial"
+    if base[0].isdigit():
+        base = "_" + base
+    return base + suffix
+
+
+def _pt_clear_inputs(plug):
+    """清掉 plug 和它的子屬性（R/G/B、X/Y/Z）上的輸入。"""
+    node, attr = plug.split(".", 1)
+    children = cmds.attributeQuery(attr, node=node, listChildren=True) or []
+    pairs = set()
+    for p in [plug] + [node + "." + c for c in children]:
+        found = cmds.listConnections(p, source=True, destination=False, plugs=True, connections=True) or []
+        pairs.update(zip(found[0::2], found[1::2]))
+    for dst, src in pairs:
+        cmds.disconnectAttr(src, dst)
+
+
+def _pt_feeds(node, plug):
+    """node 是否已經（直接或隔著其他節點）接到 plug。"""
+    sources = cmds.listConnections(plug, source=True, destination=False) or []
+    return node in sources or bool(sources and node in (cmds.listHistory(sources) or []))
+
+
+def _pt_wire(src, dst):
+    """把 src 接到 dst。已經接著就不動，保留使用者自己插在中間的調色節點。"""
+    if _pt_feeds(src.split(".")[0], dst):
+        return
+    _pt_clear_inputs(dst)
+    cmds.connectAttr(src, dst, force=True)
+
+
+def pt_pick_space(kind):
+    names = cmds.colorManagementPrefs(query=True, inputSpaceNames=True) or []
+    for want in PT_SPACES[kind]:
+        if want in names:
+            return want
+    lower = {n.lower(): n for n in names}
+    for want in PT_SPACES[kind]:
+        if want.lower() in lower:
+            return lower[want.lower()]
+    return None
+
+
+def pt_color_kind(tex):
+    """顏色類貼圖該用哪個色彩空間。"""
+    words = set(re.split(r"[^0-9a-z]+", tex.tag))
+    for word, kind in (("acescg", "acescg"), ("raw", "raw"), ("linear", "linear"), ("lin", "linear"), ("srgb", "srgb")):
+        if word in words:
+            return kind
+    return "linear" if tex.ext == ".exr" else "srgb"
+
+
+class PTBuilder(object):
+    """把一個貼圖組接到一個 shading group。重複執行會更新，不會多長一套節點。"""
+
+    def __init__(self, ts, opts):
+        self.ts, self.opts = ts, dict(PT_DEFAULTS, **opts)
+        self.done, self.warn, self.info = [], [], []
+        self.sg = self.mat = self.uid = None
+
+    # ---- 管理節點
+    def owned(self, role):
+        for node in cmds.ls("*.ptLinkOwner", objectsOnly=True, recursive=True) or []:
+            if cmds.getAttr(node + ".ptLinkOwner") == self.uid and _pt_get(node, "ptLinkRole") == role:
+                return node
+        return None
+
+    def node(self, role, node_type, suffix, **kind):
+        node = self.owned(role)
+        if not node:
+            node = cmds.shadingNode(node_type, name=_pt_node_name(self.ts.name, suffix), **(kind or {"asUtility": True}))
+            _pt_tag(node, ptLinkOwner=self.uid, ptLinkRole=role)
+        return node
+
+    def drop(self, *roles):
+        for role in roles:
+            node = self.owned(role)
+            if node:
+                cmds.delete(node)
+
+    def file(self, channel, color=False):
+        tex = self.ts.maps[channel]
+        fresh = not self.owned("file_" + channel)
+        node = self.node("file_" + channel, "file", "_" + channel, asTexture=True, isColorManaged=True)
+        if fresh:
+            place = self.node("place2d", "place2dTexture", "_place2d")
+            for attr in _PT_PLACE2D:
+                cmds.connectAttr(place + "." + attr, node + "." + attr, force=True)
+            cmds.connectAttr(place + ".outUV", node + ".uvCoord", force=True)
+            cmds.connectAttr(place + ".outUvFilterSize", node + ".uvFilterSize", force=True)
+        _pt_set(node, "fileTextureName", tex.path)
+        _pt_set(node, "uvTilingMode", 3 if tex.is_udim else 0)
+        space = pt_pick_space(pt_color_kind(tex) if color else "raw")
+        if space:
+            _pt_set(node, "ignoreColorSpaceFileRules", True)
+            _pt_set(node, "colorSpace", space)
+        else:
+            self.warn.append(u"%s：場景的色彩設定裡找不到對應的色彩空間，請自己檢查" % PT_LABEL[channel])
+        return node
+
+    # ---- 材質與 shading group
+    def prepare(self, target):
+        kind, value = target
+        if kind == "sg":
+            self.sg = value
+        else:
+            for sg in cmds.ls(type="shadingEngine") or []:
+                if _pt_get(sg, "ptLinkSet") == self.ts.name:
+                    self.sg = sg
+            if not self.sg:
+                self.sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True,
+                                    name=_pt_node_name(self.ts.name, "SG"))
+        self.uid = _pt_get(self.sg, "ptLinkId") or uuid.uuid4().hex
+        _pt_tag(self.sg, ptLinkId=self.uid, ptLinkSet=self.ts.name)
+
+        want = self.opts["material"]
+        old = _pt_first(cmds.listConnections(self.sg + ".surfaceShader", source=True, destination=False))
+        if old and cmds.nodeType(old) == want:
+            self.mat = old
+            return
+        new = cmds.shadingNode(want, asShader=True, name=_pt_node_name(self.ts.name, "_new"))
+        cmds.connectAttr(new + ".outColor", self.sg + ".surfaceShader", force=True)
+        name = _pt_node_name(self.ts.name)
+        if old:
+            if _pt_get(old, "ptLinkOwner") == self.uid:            # 之前是我們建的，換類型就換掉
+                name = _pt_leaf(old)
+                cmds.delete(old)
+            elif not (cmds.referenceQuery(old, isNodeReferenced=True) or old in (cmds.ls(defaultNodes=True) or [])):
+                # 新材質沿用原本的名字，之後再匯出 FBX 給 PT，貼圖組才對得上
+                name = _pt_leaf(old)
+                kept = cmds.rename(old, name + "_old")
+                self.info.append(u"原本的材質保留成 %s" % kept)
+        self.mat = cmds.rename(new, name)
+        _pt_tag(self.mat, ptLinkOwner=self.uid, ptLinkRole="mat")
+
+    def assign(self, target, selection):
+        kind, value = target
+        if kind == "mesh":
+            cmds.sets(pt_mesh_items([value]), edit=True, forceElement=self.sg)
+        elif kind == "selection":
+            if selection:
+                cmds.sets(selection, edit=True, forceElement=self.sg)
+            elif not cmds.sets(self.sg, query=True):
+                self.warn.append(u"沒有選取模型，材質建好了但還沒指定")
+
+    def shapes(self):
+        out = []
+        for item in cmds.sets(self.sg, query=True) or []:
+            shape = item.split(".")[0]
+            if cmds.nodeType(shape) == "transform":
+                shape = _pt_first(cmds.listRelatives(shape, shapes=True, noIntermediate=True, fullPath=True))
+            if shape and shape not in out:
+                out.append(shape)
+        return out
+
+    # ---- 各通道
+    def plug(self, channel, src, label=None):
+        attr = PT_ATTRS[self.opts["material"]][channel]
+        if not _pt_has(self.mat, attr):
+            self.warn.append(u"%s：這種材質沒有 %s，沒有接" % (PT_LABEL[channel], attr))
+            return
+        _pt_wire(src, self.mat + "." + attr)
+        self.done.append(label or PT_LABEL[channel])
+
+    def scalar_source(self, maps):
+        """找出金屬、粗糙、AO 各自來自哪張圖的哪個通道。"""
+        out = {}
+        if "orm" in maps:
+            f = self.file("orm")
+            out.update(ao=f + ".outColorR", roughness=f + ".outColorG", metalness=f + ".outColorB")
+        packed = "unitymask" if "unitymask" in maps else "maskmap" if "maskmap" in maps else None
+        if packed:
+            f = self.file(packed)
+            out["metalness"] = f + ".outColorR"
+            out["roughness"] = self.invert(packed, f + ".outAlpha")
+            if packed == "maskmap":
+                out["ao"] = f + ".outColorG"
+        if "glossiness" in maps:
+            out["roughness"] = self.invert("glossiness", self.file("glossiness") + ".outColorR")
+        for channel in ("metalness", "roughness"):
+            if channel in maps:
+                out[channel] = self.file(channel) + ".outColorR"
+        if "ao" in maps and self.opts["ao"]:
+            out["ao"] = self.file("ao") + ".outColorR"
+        return out
+
+    def invert(self, channel, src):
+        rev = self.node("rev_" + channel, "reverse", "_%s_reverse" % channel)
+        _pt_wire(src, rev + ".inputX")
+        return rev + ".outputX"
+
+    def build(self, target, selection):
+        self.prepare(target)
+        self.assign(target, selection)
+        maps, table = self.ts.maps, PT_ATTRS[self.opts["material"]]
+        for attr, value in table["_set"].items():
+            if not cmds.listConnections(self.mat + "." + attr, source=True, destination=False):
+                _pt_set(self.mat, attr, value)
+
+        scalars = self.scalar_source(maps)
+        if "basecolor" in maps:
+            base = self.file("basecolor", color=True) + ".outColor"
+            if self.opts["ao"] and scalars.get("ao"):
+                mult = self.node("ao_mult", "multiplyDivide", "_ao_multiply")
+                _pt_wire(base, mult + ".input1")
+                for axis in "XYZ":
+                    _pt_wire(scalars["ao"], mult + ".input2" + axis)
+                if not _pt_feeds(mult, self.mat + "." + table["basecolor"]):
+                    _pt_clear_inputs(self.mat + "." + table["basecolor"])
+                base = mult + ".output"
+                self.done.append(u"AO")
+            elif self.owned("ao_mult"):
+                self.drop("ao_mult", "file_ao")
+            self.plug("basecolor", base)
+        for channel in ("metalness", "roughness"):
+            if scalars.get(channel):
+                self.plug(channel, scalars[channel])
+        self.build_normal(maps)
+        self.build_height(maps)
+        if "emissive" in maps:
+            self.plug("emissive", self.file("emissive", color=True) + ".outColor")
+            _pt_set(self.mat, *table["_emit"])
+        if "opacity" in maps:
+            f = self.file("opacity")
+            self.plug("opacity", f + (".outColorR" if table["opacity"] == "geometryOpacity" else ".outColor"))
+            for shape in self.shapes():
+                _pt_set(shape, "aiOpaque", False)
+        if "transmission" in maps:
+            self.plug("transmission", self.file("transmission") + ".outColorR")
+
+    def bump(self):
+        node = self.node("bump", "bump2d", "_bump2d")
+        for attr in ("aiFlipR", "aiFlipG", "aiSwapTangents"):    # MtoA 預設會翻轉，PT 的圖不用
+            _pt_set(node, attr, False)
+        return node
+
+    def build_normal(self, maps):
+        if "normal" not in maps:
+            return
+        if self.opts["height"] == "bump" and "height" in maps:   # 使用者選了用高度取代法線
+            self.drop("file_normal")
+            return
+        tex, fmt = maps["normal"], self.opts["normal"]
+        if fmt == "auto":
+            fmt = tex.normal_hint or pt_normal_format(tex.path)
+            if not fmt:
+                fmt = "opengl"
+                self.warn.append(u"看不出法線格式，先當 OpenGL；凹凸相反時改選 DirectX 再接一次")
+        bump = self.bump()
+        _pt_set(bump, "bumpInterp", 1)
+        _pt_set(bump, "bumpDepth", 1.0)
+        _pt_set(bump, "aiFlipG", fmt == "directx")
+        _pt_wire(self.file("normal") + ".outAlpha", bump + ".bumpValue")
+        self.plug("normal", bump + ".outNormal", u"法線（%s）" % ("DirectX" if fmt == "directx" else "OpenGL"))
+        if fmt == "directx":
+            self.warn.append(u"法線是 DirectX：Arnold 算圖已修正，但視窗預覽的凹凸會相反。PT 改輸出 OpenGL 就會一致")
+
+    def build_height(self, maps):
+        mode = self.opts["height"]
+        if mode == "auto":                                       # PT 輸出的法線已包含高度細節
+            mode = "none" if "normal" in maps else "bump"
+        if "height" not in maps:
+            return
+        if mode != "displacement":
+            self.drop("disp")
+        if mode == "none":
+            self.drop("file_height")
+            if self.opts["height"] == "auto":
+                self.info.append(u"高度沒有接，法線已經包含高度細節")
+            if "normal" not in maps:
+                self.drop("bump")
+            return
+        scale = float(self.opts["height_scale"])
+        f = self.file("height")
+        _pt_set(f, "alphaIsLuminance", True)
+        if mode == "bump":
+            _pt_set(f, "alphaGain", 1.0)
+            _pt_set(f, "alphaOffset", 0.0)
+            bump = self.bump()
+            _pt_set(bump, "bumpInterp", 0)
+            _pt_set(bump, "bumpDepth", scale)
+            _pt_wire(f + ".outAlpha", bump + ".bumpValue")
+            _pt_wire(bump + ".outNormal", self.mat + "." + PT_ATTRS[self.opts["material"]]["normal"])
+            self.done.append(u"高度（凹凸）")
+            return
+        # PT 的高度以中間灰為 0，所以把 0.5 平移到 0
+        _pt_set(f, "alphaGain", scale)
+        _pt_set(f, "alphaOffset", -scale / 2.0)
+        disp = self.node("disp", "displacementShader", "_displacement", asShader=True)
+        _pt_wire(f + ".outAlpha", disp + ".displacement")
+        _pt_wire(disp + ".displacement", self.sg + ".displacementShader")
+        for shape in self.shapes():
+            if _pt_get(shape, "aiSubdivType") == 0:
+                # 有開平滑預覽用 catclark，沒開用 linear，才不會改變外形
+                _pt_set(shape, "aiSubdivType", 1 if _pt_get(shape, "displaySmoothMesh") else 2)
+                _pt_set(shape, "aiSubdivIterations", max(_pt_get(shape, "aiSubdivIterations") or 0, 2))
+        self.done.append(u"高度（置換）")
+
+
+def pt_material_type(name):
+    """確認材質類型可以用，不行就退到 standardSurface。回傳 (可用類型, 提醒)。"""
+    if name == "aiStandardSurface" and not cmds.pluginInfo("mtoa", query=True, loaded=True):
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+        except RuntimeError:
+            pass
+    if name in (cmds.allNodeTypes() or []):
+        return name, None
+    if name == "aiStandardSurface":
+        return "standardSurface", u"Arnold（mtoa）沒有載入，先改用 Maya 標準材質"
+    return "standardSurface", u"這個版本的 Maya 沒有 %s，先改用 Maya 標準材質" % name
+
+
+def pt_connect(jobs, opts):
+    """jobs: [(TextureSet, target)]。整批可以用一次 Undo 還原。回傳 [{set, done, warn, info, error}]。"""
+    opts = dict(PT_DEFAULTS, **opts)
+    selection = cmds.ls(selection=True, long=True) or []
+    pickable = pt_mesh_items(selection)
+    opts["material"], note = pt_material_type(opts["material"])
+    results = []
+    cmds.undoInfo(openChunk=True, chunkName="PT Link")
+    try:
+        for ts, target in jobs:
+            b, error = PTBuilder(ts, opts), None
+            try:
+                b.build(target, pickable)
+            except Exception as exc:                             # 一組失敗不影響其他組
+                traceback.print_exc()
+                error = str(exc).strip() or exc.__class__.__name__
+            results.append({"set": ts, "done": b.done, "warn": ([note] if note else []) + b.warn, "info": b.info,
+                            "error": error})
+        if selection:
+            cmds.select([s for s in selection if cmds.objExists(s)], replace=True)
+        else:
+            cmds.select(clear=True)
+        pt_show_textures()
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return results
+
+
+def pt_show_textures():
+    for panel in cmds.getPanel(type="modelPanel") or []:
+        try:
+            cmds.modelEditor(panel, edit=True, displayTextures=True)
+        except RuntimeError:
+            pass
+
+
+def pt_reload_textures():
+    """PT 重新輸出（檔名不變）後，叫 Maya 和 Arnold 重讀。回傳張數。"""
+    nodes = [n for n in cmds.ls("*.ptLinkOwner", objectsOnly=True, recursive=True) or [] if cmds.nodeType(n) == "file"]
+    for n in nodes:
+        cmds.setAttr(n + ".fileTextureName", cmds.getAttr(n + ".fileTextureName"), type="string")
+        if _pt_get(n, "uvTilingMode"):
+            try:
+                cmds.ogs(regenerateUVTilePreview=n)
+            except RuntimeError:
+                pass
+    if nodes and hasattr(cmds, "arnoldFlushCache"):
+        try:
+            cmds.arnoldFlushCache(textures=True)
+        except RuntimeError:
+            pass
+    return len(nodes)
+
+
+# -- 介面用的小工具 -----------------------------------------------------------
+PT_STRIP = (("basecolor", u"顏色"), ("metalness", u"金屬"), ("roughness", u"粗糙"), ("normal", u"法線"),
+            ("height", u"高度"), ("emissive", u"發光"), ("opacity", u"透明"))
+
+
+def pt_covered(ts):
+    """這組貼圖涵蓋哪些通道（合併圖會展開）。"""
+    have = set(ts.maps)
+    if have & {"orm", "unitymask", "maskmap"}:
+        have |= {"metalness", "roughness"}
+    if "glossiness" in have:
+        have.add("roughness")
+    return have
+
+
+def pt_thumb(path, size):
+    reader = QtGui.QImageReader(path)
+    reader.setAutoTransform(True)
+    if reader.canRead():
+        reader.setScaledSize(QtCore.QSize(size, size))
+        img = reader.read()
+        if not img.isNull():
+            return QtGui.QPixmap.fromImage(img)
+    return None
+
+
+# ---------------------------------------------------------------------------
 # 圖像化介面（PySide2／PySide6）
 # ---------------------------------------------------------------------------
 try:
@@ -4265,6 +5447,7 @@ C_TEXT3 = "#7c7c7c"
 C_ACCENT = "#4fb0a5"
 C_ACCENT_DIM = "#3b8a81"
 C_WARN = "#d9a05b"
+C_BAD = "#e59a8f"
 
 QSS = """
 QWidget#rkRoot { background: %(bg)s; }
@@ -4272,24 +5455,31 @@ QWidget { color: %(text)s; font-size: 12px; }
 QLabel#rkTitle { font-size: 15px; font-weight: 500; }
 QLabel#rkSection { color: %(text2)s; font-size: 12px; font-weight: 500; padding-top: 4px; }
 QLabel#rkHint { color: %(text3)s; font-size: 11px; }
+QLabel#rkWarn { color: %(warn)s; font-size: 11px; }
+QLabel#rkBad { color: %(bad)s; font-size: 11px; }
+QLabel#rkGood { color: %(accent)s; font-size: 11px; }
 QLabel#rkValue { background: %(surface)s; border: 1px solid %(line)s; border-radius: 4px; padding: 4px 8px; }
 QLabel#rkStatus { color: %(text2)s; padding: 6px 8px; border-top: 1px solid %(line)s; }
 QFrame#rkCard { background: %(surface)s; border: 1px solid %(line)s; border-radius: 6px; }
+QFrame#rkRow { border: none; border-bottom: 1px solid %(line)s; }
+QLabel#rkThumb { background: %(raised)s; border-radius: 4px; color: %(text3)s; }
 QPushButton { background: %(raised)s; border: 1px solid %(line)s; border-radius: 4px; padding: 5px 10px; }
 QPushButton:hover { background: %(hover)s; }
 QPushButton:pressed { background: %(surface)s; }
 QPushButton:checked { background: %(accent_dim)s; border-color: %(accent)s; }
 QPushButton#rkPrimary { background: %(accent)s; color: #10201e; font-weight: 500; border: none; padding: 9px 12px; font-size: 13px; }
 QPushButton#rkPrimary:hover { background: #5cc2b6; }
+QPushButton:disabled { color: %(text3)s; }
+QPushButton#rkPrimary:disabled { background: %(raised)s; color: %(text3)s; }
 QToolButton { background: %(raised)s; border: 1px solid %(line)s; border-radius: 4px; padding: 4px 8px; }
 QToolButton:hover { background: %(hover)s; }
 QToolButton:checked { background: %(accent_dim)s; border-color: %(accent)s; }
 QToolButton#rkFold { background: transparent; border: none; color: %(text2)s; padding: 2px 0; }
 QTabWidget::pane { border: none; border-top: 1px solid %(line)s; }
-QTabBar::tab { background: transparent; color: %(text2)s; padding: 8px 16px; border: none; border-bottom: 2px solid transparent; }
+QTabBar::tab { background: transparent; color: %(text2)s; padding: 8px 12px; border: none; border-bottom: 2px solid transparent; }
 QTabBar::tab:selected { color: %(text)s; border-bottom: 2px solid %(accent)s; }
 QTabBar::tab:hover { color: %(text)s; }
-QSpinBox, QDoubleSpinBox, QComboBox { background: %(surface)s; border: 1px solid %(line)s; border-radius: 4px; padding: 3px 6px; min-height: 18px; }
+QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit { background: %(surface)s; border: 1px solid %(line)s; border-radius: 4px; padding: 3px 6px; min-height: 18px; }
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width: 16px; border: none; background: transparent; }
 QAbstractSpinBox::up-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 5px solid %(text2)s; }
 QAbstractSpinBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid %(text2)s; }
@@ -4300,10 +5490,13 @@ QSlider::groove:horizontal { height: 4px; background: %(raised)s; border-radius:
 QSlider::sub-page:horizontal { background: %(accent_dim)s; border-radius: 2px; }
 QSlider::handle:horizontal { background: %(text)s; width: 12px; margin: -5px 0; border-radius: 6px; }
 QCheckBox { spacing: 6px; }
+QProgressBar { border: none; border-radius: 2px; background: %(raised)s; }
+QProgressBar::chunk { border-radius: 2px; background: %(accent)s; }
 QScrollArea { border: none; background: transparent; }
+QScrollArea#rkList { background: %(surface)s; border: 1px solid %(line)s; border-radius: 6px; }
 QScrollArea > QWidget > QWidget { background: transparent; }
 """ % dict(bg=C_BG, surface=C_SURFACE, raised=C_RAISED, hover=C_HOVER, line=C_LINE,
-           text=C_TEXT, text2=C_TEXT2, text3=C_TEXT3, accent=C_ACCENT, accent_dim=C_ACCENT_DIM)
+           text=C_TEXT, text2=C_TEXT2, text3=C_TEXT3, accent=C_ACCENT, accent_dim=C_ACCENT_DIM, warn=C_WARN, bad=C_BAD)
 
 
 def _svg_icon(name, size, color):
@@ -4889,6 +6082,633 @@ if QtWidgets is not None:
             self._stop = True
             super(ProjectPicker, self).reject()
 
+    class FacePanel(QtWidgets.QWidget):
+        """「重拓樸」分頁裡的自動做頭。雕刻預設用高模，也可以另外指定。"""
+
+        def __init__(self, parent=None):
+            super(FacePanel, self).__init__(parent)
+            self.sources = []   # 另外指定的雕刻（UUID）；空的就用高模
+            self.result = None  # 最後做出來的低模（UUID）
+            self.run = {"job": None, "preview": None}
+            self.after = None
+            self.serial = 0
+            self.clock = 0.0
+            self.timer = QtCore.QTimer(self)
+            self.timer.setInterval(60)
+            self.timer.timeout.connect(self.tick)
+            self._build()
+            self.refresh()
+            # 停靠時關掉分頁會直接刪除介面，計算要跟著停
+            run = self.run
+            self.destroyed.connect(lambda *_: _face_stop(run))
+
+        def _build(self):
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(8)
+            lay.addWidget(_label(u"選雕刻好的頭，自動做出有眼圈、嘴圈和耳朵的四邊面低模。頭要直立，頭髮、帽子先分開",
+                                 "rkHint", wrap=True))
+            self.need = _label(u"需要 Rust 加速元件，到「設定」分頁安裝後就能用", "rkWarn", wrap=True)
+            lay.addWidget(self.need)
+
+            self.name = _label(u"", "rkValue")
+            self.name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            self.take = self._button(u"用選取的", self.use_selection,
+                                     u"不想用高模時按這裡。眼球分開的雕刻可以一起選；什麼都沒選就改回用高模")
+            self.density = self._combo(FACE_DENSITY, 1)
+            grid = QtWidgets.QGridLayout()
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(6)
+            grid.setColumnStretch(1, 1)
+            grid.addWidget(_label(u"雕刻", "rkHint"), 0, 0)
+            grid.addWidget(self.name, 0, 1)
+            grid.addWidget(self.take, 0, 2)
+            grid.addWidget(_label(u"密度", "rkHint"), 1, 0)
+            grid.addWidget(self.density, 1, 1, 1, 2)
+            lay.addLayout(grid)
+
+            self.main = self._button(u"自動做頭", self.main_clicked)
+            self.main.setObjectName("rkPrimary")
+            lay.addWidget(self.main)
+            self.bar = QtWidgets.QProgressBar()
+            self.bar.setRange(0, 1000)
+            self.bar.setTextVisible(False)
+            self.bar.setFixedHeight(4)
+            lay.addWidget(self.bar)
+            self.message = _label(u"", "rkHint", wrap=True)
+            lay.addWidget(self.message)
+
+            self.detail = self._button(u"產生細節模型", self.make_detail, u"把低模細分後貼回雕刻，另存成一個新模型")
+            self.eye = self._button(u"顯示／隱藏雕刻", self.toggle_sculpt)
+            lay.addWidget(_hrow(self.detail, self.eye))
+
+            fix = QtWidgets.QWidget()
+            fl = QtWidgets.QVBoxLayout(fix)
+            fl.setContentsMargins(20, 0, 0, 4)
+            fl.setSpacing(6)
+            self.mark = self._button(u"放上標記點", self.show_marks, u"在五官位置放上定位點，拖到正確位置後重算")
+            self.redo = self._button(u"依標記點重算", lambda: self.start(True))
+            fl.addWidget(_hrow(self.mark, self.redo))
+            self.picks = QtWidgets.QWidget()
+            g = QtWidgets.QGridLayout(self.picks)
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setSpacing(4)
+            g.setColumnStretch(1, 1)
+            g.setColumnStretch(2, 1)
+            g.addWidget(_label(u"按名稱選取標記點，再用移動工具拖，會吸附在雕刻表面。左右以角色為準", "rkHint", wrap=True),
+                        0, 0, 1, 3)
+            g.addWidget(_label(u"中央", "rkHint"), 1, 0)
+            g.addWidget(self._picker("nose", u"鼻尖"), 1, 1)
+            g.addWidget(self._picker("chin", u"下巴"), 1, 2)
+            for i, (key, text) in enumerate(FACE_MARK_PAIRS, 2):
+                g.addWidget(_label(text, "rkHint"), i, 0)
+                g.addWidget(self._picker(key + ".R", u"右"), i, 1)
+                g.addWidget(self._picker(key + ".L", u"左"), i, 2)
+            g.addWidget(self._button(u"移除標記點", self.clear_marks), len(FACE_MARK_PAIRS) + 2, 1, 1, 2)
+            fl.addWidget(self.picks)
+            self.fold = Fold(u"五官位置不準時", fix)
+            lay.addWidget(self.fold)
+
+            axes = (u"+Z", u"+X", u"-Z", u"-X") if not IN_MAYA or _y_up() else (u"-Y", u"+X", u"+Y", u"-X")
+            self.facing = self._combo((u"自動判斷",) + axes)
+            self.symmetry = self._combo(FACE_SYMMETRY)
+            self.symmetry.setToolTip(u"對稱以世界座標 X = 0 為中心")
+            lay.addWidget(Fold(u"臉朝向、左右對稱", _form([(u"臉朝向", self.facing), (u"左右對稱", self.symmetry)])))
+
+        def _button(self, text, slot, tip=None):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda *_: self._guard(slot))
+            if tip:
+                b.setToolTip(tip)
+            return b
+
+        def _picker(self, key, text):
+            return self._button(text, lambda: face_pick_mark(key))
+
+        @staticmethod
+        def _combo(items, index=0):
+            c = QtWidgets.QComboBox()
+            c.addItems(list(items))
+            c.setCurrentIndex(index)
+            return c
+
+        def _guard(self, slot):
+            """按鈕出錯時把原因寫在介面上，不要沒反應。"""
+            try:
+                slot()
+            except Exception as e:
+                self._failed(e)
+            self.refresh()
+
+        def _failed(self, e):
+            traceback.print_exc()
+            self.stop()
+            self.say(u"發生錯誤：%s。詳細內容在 Script Editor" % e)
+
+        def say(self, text):
+            self.message.setText(text)
+            self.message.setVisible(bool(text))
+
+        def picked(self):
+            """要用的雕刻：另外指定的，沒有就是高模。"""
+            own = _from_uuids(self.sources)
+            if own:
+                return own
+            s = STATE.surface
+            return (cmds.ls(s.name, long=True) or []) if s else []
+
+        def made(self):
+            return _from_uuids([self.result]) if self.result else []
+
+        def refresh(self):
+            ready, busy = face_ready(), self.run["job"] is not None
+            src, res = (self.picked(), self.made()) if IN_MAYA else ([], [])
+            marked = bool(face_marks()) if IN_MAYA else False
+            if not src:
+                text = u"先設高模，或選一個頭按右邊"
+            else:
+                text = _short(src[0]) + (u"，共 %d 個" % len(src) if len(src) > 1 else u"")
+                if not _from_uuids(self.sources):
+                    text += u"（高模）"
+            self.name.setText(text)
+            self.name.setToolTip(u"\n".join(src))
+            self.need.setVisible(not ready)
+            self.main.setText(u"取消" if busy else u"自動做頭")
+            self.main.setEnabled(busy or (ready and bool(src)))
+            self.bar.setVisible(busy)
+            for w in (self.take, self.density, self.facing, self.symmetry):
+                w.setEnabled(ready and not busy)
+            idle = ready and bool(src) and not busy
+            self.mark.setEnabled(idle)
+            self.redo.setEnabled(idle and marked)
+            self.picks.setVisible(marked)
+            self.picks.setEnabled(not busy)
+            self.detail.setEnabled(idle and bool(res))
+            self.eye.setEnabled(idle)
+            self.message.setVisible(bool(self.message.text()))
+
+        # -- 動作 ------------------------------------------------------------
+        def use_selection(self):
+            got = [n for n in face_selected() if n not in self.made()]
+            self.sources = _uuids(got) if got else []
+            self.say(u"" if got else u"沒有選取網格，改用高模")
+
+        def main_clicked(self):
+            if self.run["job"]:
+                self.stop()
+                self.say(u"已取消")
+            else:
+                self.start(False)
+
+        def _begin(self, job, after):
+            self.run["job"], self.after, self.serial = job, after, 0
+            self.clock = time.time()
+            self.bar.setValue(0)
+            self.timer.start()
+
+        def start(self, use_marks):
+            src = self.picked()
+            if not src:
+                self.say(u"找不到雕刻模型，請重新選取")
+                return
+            if _face_count(src) < FACE_MIN_FACES:
+                self.say(FACE_ERRORS["small"])
+                return
+            marks = face_read_marks() if use_marks else {}
+            if use_marks and len(marks) < 4:
+                self.say(u"標記點不足 4 個，請重新放上標記點")
+                return
+            self.say(u"讀取模型")
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
+            pts, tris = face_read_sculpt(src)
+            level = self.density.currentIndex()
+            job = FaceJob.fit(_NATIVE["core"], pts, tris, level, FACE_YAW[self.facing.currentIndex()], marks,
+                              self.symmetry.currentIndex())
+            self.run["preview"] = FacePreview(level)
+            self._begin(job, lambda: self._finish(level, src))
+
+        def tick(self):
+            job, preview = self.run["job"], self.run["preview"]
+            if not job:
+                self.timer.stop()
+                return
+            try:
+                state, done, step, serial = job.poll()
+                if state == job.RUNNING:
+                    self.bar.setValue(int(done * 1000))
+                    self.say(u"%s，%d / 4" % (FACE_STEPS.get(step, u"準備中"), max(step, 1)) if preview
+                             else u"細分並貼合雕刻")
+                    if preview and serial != self.serial:
+                        self.serial = serial
+                        if not preview.update(job.points(job.PREVIEW)):
+                            self.stop()
+                            self.say(u"預覽模型被刪除，已停止")
+                            self.refresh()
+                    return
+                self.timer.stop()
+                if state == job.DONE:
+                    self.after()
+                else:
+                    self.say(FACE_ERRORS.get(job.error(), u"已取消"))
+            except Exception as e:
+                self._failed(e)
+            self.stop()
+            self.refresh()
+
+        def stop(self):
+            self.timer.stop()
+            _face_stop(self.run)
+
+        def _finish(self, level, src):
+            job = self.run["job"]
+            info = job.info()
+            cage, full = job.points(job.CAGE), job.points(job.FULL)
+            self.run["preview"].remove()
+            node = face_commit(cage, full, level, src, self.made())
+            self.result = _uuids(node)[0]
+            cmds.makeLive(none=True)
+            text = u"完成，%d 面，全部四邊面，%.1f 秒" % (_face_count([node]), time.time() - self.clock)
+            if info["symmetric"]:
+                text += u"，左右對稱"
+            if info["unsure"]:
+                text += u"\n這顆頭和一般人臉差很多，請檢查五官，不準就用標記點"
+                self.fold.btn.setChecked(True)
+            self.say(text)
+
+        def show_marks(self):
+            res = self.made()
+            face_show_marks(self.picked(), res[0] if res else None)
+            self.say(u"把標記點拖到正確位置，再按「依標記點重算」")
+
+        def clear_marks(self):
+            with _one_undo("FaceLoop markers"):
+                face_clear_marks()
+            cmds.makeLive(none=True)
+            self.say(u"")
+
+        def make_detail(self):
+            cage = self.made()[0]
+            pts, tris = face_read_sculpt(self.picked())
+            c, counts, connects = face_read_cage(cage)
+            trust = face_trust(cage, len(c) // 3, counts, connects)
+            self._begin(FaceJob.detail(_NATIVE["core"], pts, tris, c, counts, connects, trust),
+                        lambda: self._finish_detail(cage))
+
+        def _finish_detail(self, cage):
+            job = self.run["job"]
+            node = face_commit_detail(job.points(job.PREVIEW), job.quads(), cage)
+            self.say(u"已產生 %s，%d 面。低模先隱藏起來了，在 Outliner 裡" % (_short(node), _face_count([node])))
+
+        def toggle_sculpt(self):
+            self.say(u"雕刻已顯示" if face_toggle_visible(self.picked()) else u"雕刻已隱藏")
+
+    class PTRow(QtWidgets.QFrame):
+        """一組貼圖：勾選、縮圖、有哪些通道、要接到哪個材質。"""
+
+        THUMB = 56
+
+        def __init__(self, ts, root, parent=None):
+            super(PTRow, self).__init__(parent)
+            self.setObjectName("rkRow")
+            self.ts, self.manual = ts, False
+            self.check = QtWidgets.QCheckBox()
+            self.check.setChecked(True)
+            self.check.setAccessibleName(ts.name)
+            self.thumb = QtWidgets.QLabel()
+            self.thumb.setObjectName("rkThumb")
+            self.thumb.setFixedSize(self.THUMB, self.THUMB)
+            self.thumb.setAlignment(QtCore.Qt.AlignCenter)
+
+            title = _label(ts.name)
+            title.setToolTip(ts.folder)
+            title.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            head = QtWidgets.QHBoxLayout()
+            head.setSpacing(8)
+            head.addWidget(title, 1)
+            sub = os.path.relpath(ts.folder, root).replace("\\", "/")
+            meta = ([] if sub == "." else [sub]) + ([u"UDIM %d 格" % ts.udim_count] if ts.udim_count else [])
+            if meta:
+                head.addWidget(_label(u"  ".join(meta), "rkHint"))
+
+            have = pt_covered(ts)
+            text = u"  ".join(t for k, t in PT_STRIP if k in have)
+            missing = [t for k, t in PT_STRIP if k in ("basecolor", "roughness", "normal") and k not in have]
+            if missing:
+                text += u"（沒有%s）" % u"、".join(missing)
+            channels = _label(text, "rkHint", wrap=True)
+            tip = [u"%s：%s" % (PT_LABEL[k], os.path.basename(t.path)) for k, t in sorted(ts.maps.items())]
+            if ts.unused:
+                tip.append(u"不會接：" + u"、".join(ts.unused))
+            channels.setToolTip("\n".join(tip))
+
+            self.target = QtWidgets.QComboBox()
+            self.target.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            self.target.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.target.setMinimumContentsLength(8)
+            self.target.activated.connect(lambda *_: setattr(self, "manual", True))
+            self.target.setAccessibleName(u"接到")
+            to = QtWidgets.QHBoxLayout()
+            to.setSpacing(8)
+            to.addWidget(_label(u"接到", "rkHint"))
+            to.addWidget(self.target, 1)
+
+            self.status = _label(u"", "rkGood", wrap=True)
+            self.notes = _label(u"", "rkWarn", wrap=True)
+            self.info = _label(u"", "rkHint", wrap=True)
+            body = QtWidgets.QVBoxLayout()
+            body.setSpacing(4)
+            body.addLayout(head)
+            body.addWidget(channels)
+            body.addLayout(to)
+            for w in (self.status, self.notes, self.info):
+                w.hide()
+                body.addWidget(w)
+            lay = QtWidgets.QHBoxLayout(self)
+            lay.setContentsMargins(8, 10, 8, 10)
+            lay.setSpacing(10)
+            lay.addWidget(self.check, 0, QtCore.Qt.AlignTop)
+            lay.addWidget(self.thumb, 0, QtCore.Qt.AlignTop)
+            lay.addLayout(body, 1)
+
+        def load_thumb(self):
+            tex = self.ts.maps.get("basecolor") or next(iter(self.ts.maps.values()))
+            ratio = self.devicePixelRatioF()
+            pix = pt_thumb(tex.path, int(self.THUMB * ratio))
+            if pix:
+                pix.setDevicePixelRatio(ratio)
+                self.thumb.setPixmap(pix)
+            else:
+                self.thumb.setText(tex.ext.strip(".").upper())
+
+        def set_targets(self, materials, meshes, single):
+            current = self.target.currentData() if self.manual else None
+            auto = pt_match_target(self.ts.name, materials, meshes)
+            items = []
+            if auto and auto[0] == "mesh":
+                items.append((u"模型 %s" % _pt_leaf(auto[1]), auto))
+            for m in materials:
+                note = u"（接過，會更新）" if m["set"] == self.ts.name else u""
+                items.append((u"材質 %s%s" % (_pt_leaf(m["mat"]), note), ("sg", m["sg"])))
+            items += [(u"目前選取的模型", ("selection", None)), (u"只建材質，先不指定", ("none", None))]
+            fallback = auto or (("selection", None) if single else ("none", None))
+            self.target.blockSignals(True)
+            self.target.clear()
+            for text, data in items:
+                self.target.addItem(text, json.dumps(data))
+            index = self.target.findData(current or json.dumps(fallback))
+            if index < 0:  # 之前選的材質已經不在場景裡
+                self.manual = False
+                index = self.target.findData(json.dumps(auto or ("none", None)))
+            self.target.setCurrentIndex(max(index, 0))
+            self.target.blockSignals(False)
+
+        def chosen(self):
+            return tuple(json.loads(self.target.currentData()))
+
+        def report(self, result):
+            if result["error"]:
+                text, kind = u"失敗：" + result["error"], "rkBad"
+            else:
+                text, kind = u"已接上 " + u"、".join(result["done"]), "rkGood"
+            self.status.setObjectName(kind)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+            self.status.setText(text)
+            self.status.show()
+            for w, lines in ((self.notes, result["warn"]), (self.info, result["info"])):
+                w.setText("\n".join(lines))
+                w.setVisible(bool(lines))
+
+    class PTPanel(QtWidgets.QWidget):
+        """「PT 材質」分頁：選 Substance Painter 輸出的資料夾，一鍵接成材質。"""
+
+        def __init__(self, parent=None):
+            super(PTPanel, self).__init__(parent)
+            self.setAcceptDrops(True)
+            self.rows, self.queue, self.scene_state = [], [], None
+            self.scanned = False  # 第一次切到這個分頁才掃描，不拖慢開啟
+
+            self.path = QtWidgets.QLineEdit()
+            self.path.setPlaceholderText(u"PT 輸出貼圖的資料夾")
+            self.path.returnPressed.connect(self.rescan)
+            pick = QtWidgets.QPushButton(u"選資料夾")
+            pick.clicked.connect(lambda *_: self.pick_folder())
+            rescan = QtWidgets.QPushButton(u"重新掃描")
+            rescan.clicked.connect(self.rescan)
+            top = QtWidgets.QHBoxLayout()
+            top.setSpacing(8)
+            top.addWidget(self.path, 1)
+            top.addWidget(pick)
+            top.addWidget(rescan)
+            self.summary = _label(u"", "rkHint", wrap=True)
+
+            holder = QtWidgets.QWidget()
+            self.list = QtWidgets.QVBoxLayout(holder)
+            self.list.setContentsMargins(0, 0, 0, 0)
+            self.list.setSpacing(0)
+            self.list.addStretch(1)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setObjectName("rkList")
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            scroll.setMinimumHeight(120)
+            scroll.setWidget(holder)
+
+            self.material = self._combo(PT_MATERIALS)
+            self.normal = self._combo((("auto", u"自動判斷"), ("opengl", u"OpenGL"), ("directx", u"DirectX")))
+            self.height_mode = self._combo((("auto", u"自動（有法線就不接）"), ("displacement", u"置換"),
+                                            ("bump", u"凹凸，取代法線"), ("none", u"不接")))
+            self.height_mode.setToolTip(u"PT 輸出的法線已經包含高度細節，一般不用再接。\n需要真的改變外形時選「置換」，算圖會變慢。")
+            self.scale = _spin(0.1, 0.0, 1000.0, 0.05, 3)
+            self.scale.setToolTip(u"置換或凹凸的強度，單位跟場景一樣（預設是公分）")
+            self.ao = QtWidgets.QCheckBox(u"把 AO 疊進顏色")
+            self.ao.setToolTip(u"Arnold 會自己算陰影，通常不用開。\n只在視窗預覽想看起來更立體時開。")
+            form = QtWidgets.QGridLayout()
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(6)
+            form.setColumnStretch(1, 1)
+            for r, (text, w) in enumerate(((u"材質", self.material), (u"法線", self.normal), (u"高度", self.height_mode))):
+                form.addWidget(_label(text), r, 0)
+                form.addWidget(w, r, 1, 1, 1 if r == 2 else 2)
+            form.addWidget(self.scale, 2, 2)
+            form.addWidget(self.ao, 3, 1, 1, 2)
+
+            self.go = QtWidgets.QPushButton(u"一鍵連接")
+            self.go.setObjectName("rkPrimary")
+            self.go.clicked.connect(lambda *_: self.connect_all())
+            self.reload = QtWidgets.QPushButton(u"重新載入貼圖")
+            self.reload.setToolTip(u"PT 用同樣檔名重新輸出後按這裡，不用重接")
+            self.reload.clicked.connect(lambda *_: self.reload_all())
+            bottom = QtWidgets.QHBoxLayout()
+            bottom.setSpacing(8)
+            bottom.addWidget(self.reload)
+            bottom.addWidget(self.go, 1)
+
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(16, 12, 16, 12)
+            lay.setSpacing(8)
+            lay.addLayout(top)
+            lay.addWidget(self.summary)
+            lay.addWidget(scroll, 1)
+            lay.addLayout(form)
+            lay.addLayout(bottom)
+
+            self.load_prefs()
+            self.height_mode.currentIndexChanged.connect(self.sync)
+            self.sync()
+            self.update_go()
+
+        @staticmethod
+        def _combo(items):
+            w = QtWidgets.QComboBox()
+            for key, text in items:
+                w.addItem(text, key)
+            return w
+
+        # -- 設定 ------------------------------------------------------------
+        def load_prefs(self):
+            prefs = {}
+            if IN_MAYA and cmds.optionVar(exists=PT_PREFS_OPTVAR):
+                try:
+                    prefs = json.loads(cmds.optionVar(q=PT_PREFS_OPTVAR))
+                except ValueError:
+                    pass
+            opts = dict(PT_DEFAULTS, **prefs)
+            for w, key in ((self.material, "material"), (self.normal, "normal"), (self.height_mode, "height")):
+                w.setCurrentIndex(max(w.findData(opts[key]), 0))
+            self.scale.setValue(float(opts["height_scale"]))
+            self.ao.setChecked(bool(opts["ao"]))
+            self.path.setText(prefs.get("folder", ""))
+
+        def options(self):
+            return {"material": self.material.currentData(), "normal": self.normal.currentData(),
+                    "height": self.height_mode.currentData(), "height_scale": self.scale.value(),
+                    "ao": self.ao.isChecked()}
+
+        def save_prefs(self):
+            cmds.optionVar(stringValue=(PT_PREFS_OPTVAR, json.dumps(dict(self.options(), folder=self.path.text()))))
+
+        def sync(self, *_):
+            self.scale.setEnabled(self.height_mode.currentData() != "none")
+
+        # -- 資料夾 ----------------------------------------------------------
+        def pick_folder(self):
+            start = self.path.text()
+            if not os.path.isdir(start):
+                start = cmds.workspace(q=True, rootDirectory=True) or ""
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, u"選 PT 輸出的資料夾", start)
+            if folder:
+                self.path.setText(folder)
+                self.rescan()
+
+        def dragEnterEvent(self, e):
+            if e.mimeData().hasUrls():
+                e.acceptProposedAction()
+
+        def dropEvent(self, e):
+            path = e.mimeData().urls()[0].toLocalFile()
+            self.path.setText(path if os.path.isdir(path) else os.path.dirname(path))
+            self.rescan()
+            e.acceptProposedAction()
+
+        def rescan(self, *_):
+            self.scanned = True
+            for row in self.rows:
+                self.list.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            self.rows, self.queue = [], []
+            folder = self.path.text().strip().strip('"')
+            self.summary.setToolTip("")
+            if not folder:
+                self.summary.setText(u"選 PT 的輸出資料夾，或把資料夾拖進來。PT 輸出時範本選 Arnold (AiStandard)")
+            elif not os.path.isdir(folder):
+                self.summary.setText(u"找不到這個資料夾")
+            else:
+                self._fill(folder)
+            self.update_go()
+
+        def _fill(self, folder):
+            sets, unknown = pt_scan_folder(folder)
+            newest = {}
+            for ts in sets:
+                if ts.name not in newest or ts.mtime > newest[ts.name].mtime:
+                    newest[ts.name] = ts
+            for ts in sets:
+                row = PTRow(ts, folder)
+                if newest[ts.name] is not ts:  # 舊的輸出資料夾裡有同名的一組
+                    row.check.setChecked(False)
+                row.check.toggled.connect(self.update_go)
+                self.list.insertWidget(self.list.count() - 1, row)
+                self.rows.append(row)
+            if sets:
+                text = u"%d 組材質，%d 張貼圖" % (len(sets), sum(max(len(t.tiles), 1) for s in sets for t in s.maps.values()))
+                if unknown:
+                    text += u"，%d 個檔案認不出來" % len(unknown)
+                    self.summary.setToolTip("\n".join(unknown[:30]))
+            else:
+                text = u"這裡沒有認得的 PT 貼圖。檔名要包含 BaseColor、Roughness、Normal 這類通道名稱"
+            self.summary.setText(text)
+            self.save_prefs()
+            self.refresh_targets()
+            self.queue = list(self.rows)
+            QtCore.QTimer.singleShot(0, self.next_thumb)
+
+        def next_thumb(self):
+            """一次讀一張縮圖，貼圖很多時介面也不會卡住。"""
+            if self.queue:
+                self.queue.pop(0).load_thumb()
+                QtCore.QTimer.singleShot(0, self.next_thumb)
+
+        def refresh_targets(self, only_if_changed=False):
+            materials, meshes = pt_scene_materials(), pt_scene_meshes()
+            # 下拉選單開關也會觸發，場景沒變就不要重填，免得蓋掉正在選的項目
+            state = json.dumps([materials, meshes])
+            if only_if_changed and state == self.scene_state:
+                return
+            self.scene_state = state
+            for row in self.rows:
+                row.set_targets(materials, meshes, len(self.rows) == 1)
+
+        def update_go(self, *_):
+            self.go.setEnabled(any(r.check.isChecked() for r in self.rows))
+
+        def showEvent(self, e):
+            super(PTPanel, self).showEvent(e)
+            if not IN_MAYA:
+                return
+            if not self.scanned:
+                self.rescan()
+            elif self.rows:
+                self.refresh_targets(only_if_changed=True)
+
+        def enterEvent(self, e):
+            # 滑鼠從場景移回來時，材質或模型可能變了
+            if IN_MAYA and self.rows:
+                self.refresh_targets(only_if_changed=True)
+            super(PTPanel, self).enterEvent(e)
+
+        # -- 動作 ------------------------------------------------------------
+        def connect_all(self):
+            rows = [r for r in self.rows if r.check.isChecked()]
+            self.save_prefs()
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                results = pt_connect([(r.ts, r.chosen()) for r in rows], self.options())
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            for row, result in zip(rows, results):
+                row.report(result)
+                row.manual = False
+            self.refresh_targets()
+            bad = sum(1 for r in results if r["error"])
+            self.summary.setText(u"接好 %d 組%s。要還原就在 Maya 按一次 Ctrl+Z"
+                                 % (len(results) - bad, u"，%d 組失敗" % bad if bad else u""))
+
+        def reload_all(self):
+            n = pt_reload_textures()
+            self.summary.setText(u"重新載入 %d 張貼圖" % n if n else u"場景裡還沒有用這個工具接過的貼圖")
+
     class RetopoKitWindow(QtWidgets.QWidget):
 
         def __init__(self, parent=None):
@@ -4929,6 +6749,8 @@ if QtWidgets is not None:
             self.tabs.addTab(self._scroll(self._ref_tab()), u"三視圖")
             self.tabs.addTab(self._scroll(self._retopo_tab()), u"重拓樸")
             self.tabs.addTab(self._scroll(self._uv_tab()), u"拆 UV")
+            self.pt_panel = PTPanel()
+            self.tabs.addTab(self.pt_panel, u"PT 材質")  # 貼圖清單自己會捲動，按鈕固定在下面
             self.tabs.addTab(self._scroll(self._toon_tab()), u"二次元")
             self.tabs.addTab(self._scroll(self._settings_tab()), u"設定")
             self.tabs.currentChanged.connect(lambda i: self.refresh_uv() if i == 2 else self.refresh_ref() if i == 0 else None)
@@ -5216,6 +7038,11 @@ if QtWidgets is not None:
             self.chk_wire = QtWidgets.QCheckBox(u"線框疊在著色上")
             self.chk_wire.toggled.connect(lambda v: toggle_wire(v))
             lay.addWidget(_hrow(self.chk_xray, self.chk_wire, "stretch", spacing=16))
+
+            lay.addSpacing(8)
+            lay.addWidget(_label(u"自動做頭", "rkSection"))
+            self.face_panel = FacePanel()
+            lay.addWidget(self.face_panel)
 
             lay.addSpacing(8)
             lay.addWidget(_label(u"畫拓樸", "rkSection"))
@@ -5558,6 +7385,7 @@ if QtWidgets is not None:
                 self.refresh_ref()
             elif kind == "native":
                 self.refresh_native()
+                self.face_panel.refresh()
 
         def refresh_status(self):
             s = STATE.surface
@@ -5566,6 +7394,7 @@ if QtWidgets is not None:
                 self.lbl_retopo.setText(u"%s · %d 面" % (STATE.retopo, cmds.polyEvaluate(STATE.retopo, face=True)))
             else:
                 self.lbl_retopo.setText(u"畫第一筆時自動建立")
+            self.face_panel.refresh()
 
         def refresh_uv(self):
             if not hasattr(self, "uv_preview"):
@@ -5610,6 +7439,7 @@ if QtWidgets is not None:
             self.destroyed.connect(lambda *_: _cleanup_window_refs(jobs, listener))
 
         def closeEvent(self, e):
+            self.face_panel.stop()
             _cleanup_window_refs(self._jobs, self._on_event)
             super(RetopoKitWindow, self).closeEvent(e)
 

@@ -105,3 +105,7 @@ CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
 === MakeHuman base mesh (tests/legs.json) ===
 CC0 1.0. Simplified lower body, used only for automated tests.
 https://github.com/makehumancommunity/makehuman
+
+=== MakeHuman base mesh and morph targets (native/src/face_model.bin, face_template.json, tests/head.json) ===
+CC0 1.0. Head topology and face shape statistics used by the automatic head retopology.
+https://github.com/makehumancommunity/makehuman

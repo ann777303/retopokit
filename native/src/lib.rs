@@ -3,6 +3,9 @@
 //!
 //! 每個函式出錯時都回傳 ERROR（或空指標），Python 那邊收到就改用自己的算法。
 
+mod face;
+mod face_fit;
+mod face_geom;
 mod factor;
 mod flatten;
 mod geom;
