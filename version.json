@@ -3,22 +3,22 @@
   "notes": "一鍵拆 UV 更好畫了：切的時候會看最糟的那一小塊拉多少，長條、倒角的細面不再被放大；直邊會拉直。齒輪、滾花、柱子這種小零件會接成一片，不再每一面都切開；球分成前後兩半，眼球正面是完整的一個圓。面數多的模型算得更快，時間不夠也不會碎成一堆小片。排版改成每片朝上、模型上相連的部位排在旁邊（可以取消勾選「好畫優先」改回 Maya 的省空間排法）。另外多學了 500 個美術師拆好的模型（需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
     "core": 8,
-    "source": "f244a666e36edb69286a877f505d72a2f2abcbb73d9ca4bbc4a800021789b345",
+    "source": "9fba89a778e1e7af58218098ac66b13e79ff2d9aa93aef5369f4e06baff249d2",
     "files": {
       "linux64": {
         "path": "native/bin/retopokit_core_v8_linux64.so",
-        "sha256": "5eddddb8bb44d6f12a2758564e462e2bb84a2f9ec53b6ee0384d3379fd68045a",
-        "size": 5928464
+        "sha256": "d17d67a81650af6f1bd35544b8333cb62823666f0c15be7ca76e128b3ddda62c",
+        "size": 6020840
       },
       "macos": {
         "path": "native/bin/retopokit_core_v8_macos.dylib",
-        "sha256": "839e1616d040cb08ae759917a3c2d00a79c64ffadaeee724c93d8a676473cebc",
-        "size": 11375776
+        "sha256": "6d466d0d00241fc86056158183a6cbd5acf04c82f739a4fd2b361c9b81e87068",
+        "size": 11507008
       },
       "win64": {
         "path": "native/bin/retopokit_core_v8_win64.dll",
-        "sha256": "6bcd87d17442e1d6cd1c2e13ba539c2ecdf31fda9738b574705d46fd86eca6d5",
-        "size": 6269952
+        "sha256": "b66a0928611153e21df8e2d24dc1e66955edbaf0d2a23c6aa43f3db24730dfb0",
+        "size": 6378496
       }
     }
   }
