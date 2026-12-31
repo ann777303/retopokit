@@ -16,4 +16,4 @@ w=w[s]*np.where(np.array([D[i]['src']=='nv' for i in ids])[part][s],3.,1).astype
 # NVIDIA 道具的切線比較少，整體會偏少切，加回 0.2
 export.pack(lgb.train(PAR,lgb.Dataset(X[s],y[s],weight=w/w.mean()),700),700,DATA+'/second.bin',.2)
 # 和第一批（2026-12-27，200 棵）各投一半的票：箱子、鐵網這種簡單的形狀比較穩
-export.blend('first.bin',DATA+'/second.bin',sys.argv[1],.05)
+export.blend('first.bin',DATA+'/second.bin',sys.argv[1])
