@@ -2,23 +2,23 @@
   "version": "0.11.1",
   "notes": "一鍵拆 UV 多學了 500 個美術師拆好的模型（NVIDIA 的寫實道具、人物、動物、武器、車子）。螺絲、水桶、罐頭、機殼這類道具片數更接近原廠，人物和動物下刀的位置更準（需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
-    "core": 7,
-    "source": "6cf95e034f931a401fd257a097e10b5568b0282981ff1f9071eccccfb188919f",
+    "core": 8,
+    "source": "d82bc26824d80f3aa82c2ca44ff1e1a1c05ce8a5db5a60524c039f81ff20cec7",
     "files": {
       "linux64": {
-        "path": "native/bin/retopokit_core_v7_linux64.so",
-        "sha256": "f8151d5c9d093beee6f3802151c090701ed051b69709db23bee4fb90cd760f34",
-        "size": 4615192
+        "path": "native/bin/retopokit_core_v8_linux64.so",
+        "sha256": "43c207eb8b08da02178bd0d260184a589d2e7ac5116714d7600958dddc9c8a09",
+        "size": 5763968
       },
       "macos": {
-        "path": "native/bin/retopokit_core_v7_macos.dylib",
-        "sha256": "833a59d0802920c4e6d0c4bc786fb9ab76eaff5ac9d8799acb207f3e88ecbd69",
-        "size": 8800832
+        "path": "native/bin/retopokit_core_v8_macos.dylib",
+        "sha256": "a8b5548397d3f84a57c3fa5637db0ff05705182a383ebb79f07830c435216559",
+        "size": 11113216
       },
       "win64": {
-        "path": "native/bin/retopokit_core_v7_win64.dll",
-        "sha256": "4597e93a6bd3eed335e3e9d086f9e7d791630957665aa1e7dec616c69d0811c9",
-        "size": 4926976
+        "path": "native/bin/retopokit_core_v8_win64.dll",
+        "sha256": "35bc564f0912b2a7996fb5bc208a2a241f1effba8232c3c91e01615ccf237e77",
+        "size": 6072832
       }
     }
   }
