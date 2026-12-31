@@ -50,7 +50,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -126,7 +126,7 @@ except Exception:
 # 重的運算有兩份：native/ 裡的 Rust 版，和這個檔案裡的 Python 版，結果一樣。
 # 找得到元件就用 Rust；沒有元件、載入失敗或執行出錯，都自動改用 Python。
 # 原始碼在 GitHub 的 native 資料夾，用 ctypes 載入，所以各版本的 Maya 共用同一個檔案。
-NATIVE_CORE = 7  # 要和 native/Cargo.toml 的主版號一樣
+NATIVE_CORE = 8  # 要和 native/Cargo.toml 的主版號一樣
 
 
 def native_platform():

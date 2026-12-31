@@ -97,7 +97,9 @@ SOFTWARE.
 UV seam model (native/src/seams.bin)
 
 Statistics learned from the UV layouts of 3D models published by their authors
-on Poly Haven (CC0) and Sketchfab (CC BY 4.0, via the Objaverse dataset).
+on Poly Haven (CC0), Sketchfab (CC BY 4.0, via the Objaverse dataset) and
+NVIDIA SimReady Assets (CC BY 4.0, (c) NVIDIA Corporation,
+https://huggingface.co/datasets/nvidia/simready-assets).
 No model, texture or UV layout is included in this repository. Every model,
 author, licence and link is listed in tools/uv_seams/sources.csv.
 CC BY 4.0: https://creativecommons.org/licenses/by/4.0/

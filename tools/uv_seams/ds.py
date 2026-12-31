@@ -10,6 +10,7 @@ def read(p):
         b=open(p,'rb').read(); n=struct.unpack('<I',b[12:16])[0]; return json.loads(b[20:20+n]),b[28+n:]
     return json.load(open(p)),open(os.path.dirname(p)+'/m.bin','rb').read()
 def objects(p):
+    if p.startswith(DATA+'/nv/'): import usd; return usd.objects(p.split('/')[-2])
     j,bn=read(p); bn=np.frombuffer(bn,np.uint8)
     def acc(i):
         a=j['accessors'][i]; bv=j['bufferViews'][a['bufferView']]; t=np.dtype(CT[a['componentType']]); c=NC[a['type']]; st=bv.get('byteStride') or t.itemsize*c; off=bv.get('byteOffset',0)+a.get('byteOffset',0); n=a['count']
@@ -91,13 +92,15 @@ def do(p):
 if __name__=='__main__':
     import collections
     ph=sorted(glob.glob(DATA+'/ph/*/m.gltf')); ob={DATA+'/ob/%s.glb'%x['uid']:x for x in json.load(open(DATA+'/ob_pick2.json'))}; W=collections.Counter(); D=[]
-    info=json.load(open(DATA+'/ph.json')); fs=[p for p in ph+sorted(ob) if os.path.exists(p)]
+    info=json.load(open(DATA+'/ph.json')); nv=sorted(DATA+'/nv/%s/m.usd'%x for x in (os.listdir(DATA+'/nv') if os.path.isdir(DATA+'/nv') else []))
+    kind=lambda x:{'furniture':'furniture','electronics':'gadget','appliance':'gadget','computer':'gadget','vehicle':'vehicle'}.get(x.split('_')[0],'prop'); fs=[p for p in ph+sorted(ob) if os.path.exists(p)]+nv
     with Pool(2) as pool:
         for p,o,why in pool.imap(do,fs,4):
-            W.update((('ph' if '/ph/' in p else 'ob')+' '+(w or 'ok')) for w in why)
+            W.update((p[len(DATA)+1:][:2]+' '+(w or 'ok')) for w in why)
             o.sort(key=lambda x:-x['area'])
             for x in [x for x in o if len(x['F'])<=25000][:12]:
                 if p in ob: q=ob[p]; x.update(kind=q['kind'],model=q['name'],src='ob',by=q['by'],lic=q['lic'],uid=q['uid'])
+                elif p in nv: k=p.split('/')[-2]; x.update(kind=kind(k),model=k,src='nv',by='NVIDIA',lic='by',uid=k)
                 else: k=p.split('/')[-2]; x.update(kind='prop',model=k,src='ph',by=','.join(info[k]['authors']),lic='cc0',uid=k)
                 x['file']=p; x['V']=x['V'].astype(np.float32).astype(float); D.append(x)
     seen=set(); K=[]

@@ -33,9 +33,14 @@ class Core:
     def __call__(s,P,stretch=1.12,sym=1,kind=1,sec=20.):
         p=lambda a:a.ctypes.data_as(C.c_void_p); V=np.ascontiguousarray(P['V'],np.float64); F=P['F'].astype(np.int32).reshape(-1); n=len(P['F']); cnt=np.full(n,3,np.int32); uv=np.zeros((3*n,2)); ch=np.zeros(n,np.int32); g=np.zeros(n,np.int32); m=C.c_double()
         k=s.L.rk_unwrap(p(V),C.c_size_t(len(V)),p(cnt),C.c_size_t(n),p(F),C.c_size_t(3*n),C.c_double(stretch),C.c_int(sym),C.c_int(kind),C.c_double(sec),p(uv),p(ch),p(g),C.byref(m)); return k,uv.reshape(-1,3,2),ch,g,m.value
+ROLE=None
 def where(f):
-    """用檔名的雜湊分：加新模型不會動到原本的分法。test 只在最後驗收用"""
-    import zlib; h=zlib.crc32(('uv7'+f.split('/')[-1]+f.split('/')[-2]).encode())%100
+    """這個模型拿來做什麼。第一批用檔名的雜湊分，後來加的照 sources.csv 寫的。test 只在最後驗收用"""
+    import zlib,csv; global ROLE
+    if ROLE is None: ROLE={r[4].split('/')[-1]:'test' if r[0]=='exam' else 'train' for r in csv.reader(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'sources.csv'),encoding='utf-8')) if r[5]>'2026-12-27' and r[0]!='use'}
+    p=f.split('/'); uid=p[-2] if p[-3]=='nv' else p[-1].split('.')[0]
+    if uid in ROLE: return ROLE[uid]
+    h=zlib.crc32(('uv7'+p[-1]+p[-2]).encode())%100
     return 'test' if h<15 else 'dev' if h<30 else 'train'
 def split(D,seed=0): return {x['file']:where(x['file']) for x in D}
 def pick(D,which,cap=3,maxf=6000,minf=40,limit=None,seed=3,kinds=None):

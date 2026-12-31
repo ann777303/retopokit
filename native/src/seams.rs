@@ -736,15 +736,20 @@ impl Trees {
         })
     }
 
-    fn score(&self, x: &[f32; N]) -> f64 {
-        self.list.iter().map(|(nodes, leaves)| {
-            let mut i = if nodes.is_empty() { -1 } else { 0i16 };
-            while i >= 0 {
-                let n = nodes[i as usize];
-                i = if x[n.0 as usize] <= n.1 { n.2 } else { n.3 };
+    /// 一棵樹一次看完一批邊，再換下一棵：樹留在快取裡，比一條邊跑完全部的樹快好幾倍。
+    fn score(&self, x: &[[f32; N]], out: &mut [f64]) {
+        for (x, out) in x.chunks(512).zip(out.chunks_mut(512)) {
+            for (nodes, leaves) in &self.list {
+                for (x, out) in x.iter().zip(out.iter_mut()) {
+                    let mut i = if nodes.is_empty() { -1 } else { 0i16 };
+                    while i >= 0 {
+                        let n = nodes[i as usize];
+                        i = if x[n.0 as usize] <= n.1 { n.2 } else { n.3 };
+                    }
+                    *out += leaves[(-i - 1) as usize] as f64;
+                }
             }
-            leaves[(-i - 1) as usize] as f64
-        }).sum()
+        }
     }
 }
 
@@ -752,8 +757,12 @@ impl Trees {
 pub fn scores(x: &[[f32; N]]) -> Vec<f64> {
     let t = Trees::get();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let size = x.len().div_ceil(threads).max(1);
+    let mut out = vec![0.0; x.len()];
     std::thread::scope(|s| {
-        let jobs: Vec<_> = x.chunks(x.len().div_ceil(threads).max(1)).map(|l| s.spawn(move || l.iter().map(|x| t.score(x)).collect::<Vec<_>>())).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
-    })
+        for (x, out) in x.chunks(size).zip(out.chunks_mut(size)) {
+            s.spawn(move || t.score(x, out));
+        }
+    });
+    out
 }

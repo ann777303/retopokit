@@ -36,7 +36,9 @@ def job(a):
     k,x,y,l,j=r; w=l/max(l.sum(),1e-9); rng=np.random.default_rng(k); lim=700; q=np.minimum(1,w*lim); m=rng.random(len(w))<q
     return k,x[m],y[m],(w[m]/q[m]).astype(np.float32),mode,int(len(w))
 if __name__=='__main__':
-    D=store.index(); t=time.time(); 
-    with Pool(2) as p: R=[r for r in p.imap(job,((i,x,i%3>0) for i,x in enumerate(D)),8) if r and len(r[1])]
-    pickle.dump(dict(id=np.array([r[0] for r in R]),n=np.array([len(r[1]) for r in R]),X=np.vstack([r[1] for r in R]),y=np.concatenate([r[2] for r in R]),w=np.concatenate([r[3] for r in R])),open(DATA+'/feat.pkl','wb'),protocol=4)
-    print(len(R),sum(len(r[1]) for r in R),time.time()-t)
+    # 邊算邊寫到硬碟，幾千個模型也不會把記憶體用完
+    D=store.index(); t=time.time(); B=DATA+'/feat'; ids=[];n=[]; fx,fy,fw=(open(B+e,'wb') for e in ('.X','.y','.w'))
+    with Pool(2) as p:
+        for r in p.imap(job,((i,x,i%3>0) for i,x in enumerate(D)),8):
+            if r and len(r[1]): ids.append(r[0]); n.append(len(r[1])); fx.write(r[1].astype(np.float32).tobytes()); fy.write(r[2].astype(np.uint8).tobytes()); fw.write(r[3].astype(np.float32).tobytes())
+    [f.close() for f in (fx,fy,fw)]; pickle.dump(dict(id=np.array(ids),n=np.array(n)),open(B+'.idx','wb')); print(len(ids),sum(n),time.time()-t)
