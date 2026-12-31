@@ -26,7 +26,7 @@ fn flatness(m: &Mesh, faces: &[u32], size: f64) -> f64 {
 }
 
 /// 杯子、鍋子、燈罩、瓶子：大部分的面都繞著同一根軸。
-fn turned(m: &Mesh, faces: &[u32], area: f64) -> Option<usize> {
+pub fn turned(m: &Mesh, faces: &[u32], area: f64) -> Option<usize> {
     let mid = |f: u32| {
         let r = m.corners(f);
         let n = r.len() as f64;

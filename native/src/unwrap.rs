@@ -520,6 +520,11 @@ impl<'a> Work<'a> {
             let n = |c: usize| m.normal[m.face[c] as usize][2];
             slim && n(c as usize).min(n(m.twin[c as usize] as usize)) > 0.2
         };
+        // 側壁太多的網子，試幾十秒也攤不平
+        if faces.len() >= NET_FACES && !keep && crate::parts::lattice(m, faces) && facing(m, faces).1 < NET_FRONT {
+            self.set_sewn(&all, false);
+            return false;
+        }
         match self.handles(faces) {
             Some(path) => self.set_sewn(&path, false),
             None => {
@@ -596,7 +601,8 @@ impl<'a> Work<'a> {
                 if !keep && best.as_ref().map_or(true, |b| b.1.mean > accept) && self.loops_of(faces).len() > 8 {
                     if let Some(at) = spread(m, faces) {
                         let r = self.solve(faces, Some(&|c: u32| at[&m.v[c as usize]]), &Effort { net: true, ..self.effort(goal) });
-                        if let Some((uv, q)) = r.filter(|r| r.1.mean < knob("NET", 2.0)) {
+                        // 擠得有點多，而且有大片側壁可以分出去的，就先分
+                        if let Some((uv, q)) = r.filter(|r| r.1.mean <= accept || r.1.mean < knob("NET", 1.5) && layers(m, faces).is_none()) {
                             let slot = self.charts.len() as u32;
                             self.charts.push(None);
                             self.put(slot, faces.to_vec(), &uv, q);
@@ -1248,6 +1254,7 @@ impl<'a> Work<'a> {
         // 零星的碎片寧可多一點變形也要接上去
         let crumb = fa.area.min(fb.area) < 0.003 * m.unit * m.unit;
         let was = if crumb { was.max(1.0 + (self.limit(area) - 1.0) * 1.3) } else { was };
+        let dense = fb.faces.len() > PROBE && 4 * fa.faces.len() < fb.faces.len();
         for (edges, slit) in options {
             if self.length(&edges) < 0.18 * small {
                 continue;
@@ -1255,6 +1262,14 @@ impl<'a> Work<'a> {
             // 本來就適合當接縫的地方，要幾乎不變形才值得接
             let like = edges.iter().map(|&c| m.like[c as usize] * m.elen[c as usize]).sum::<f64>() / self.length(&edges).max(1e-300);
             let tight = 1.0 - 0.92 * (like - knob("TL", -0.5)).clamp(0.0, 1.0);
+            // 很密的一大片接一小塊，試一次要很久：大片自己就已經太鬆的、要再補一刀的都不用試
+            if dense {
+                let need = 1.0 + (self.limit(area) - 1.0) * tight;
+                let need = if tight > 0.99 && (crumb || was > self.limit(area)) { need.max(was) } else { need };
+                if slit || (fb.q.mean * fb.area + fa.area) / area > 1.0 + (need - 1.0) * 1.02 {
+                    continue;
+                }
+            }
             // 把 a 轉到貼著 b 的位置當起點
             let (r, t) = self.align(&edges);
             let old = std::mem::take(&mut self.uv);
@@ -1268,6 +1283,12 @@ impl<'a> Work<'a> {
                 }
             };
             self.set_sewn(&edges, true);
+            // 接到很大的一片：先只攤接縫附近那一小圈，那裡就擠不下的話不用整片重算
+            if dense && (self.clash(&fa.faces, &fb.faces, &edges, &start) || !self.probe(&fa.faces, b, &edges, &start)) {
+                self.uv = old;
+                self.set_sewn(&edges, false);
+                continue;
+            }
             let mut cut = Vec::new();
             if slit {
                 // 縫完變成環狀攤不平時，沿最便宜的路補一刀，例如把後腦的縫延伸到脖子
@@ -1296,6 +1317,57 @@ impl<'a> Work<'a> {
             }
         }
         None
+    }
+
+    /// 小塊直接擺過去會不會壓到大塊的其他地方，例如洞的側壁往洞裡翻，碰到對面。
+    fn clash(&self, small: &[u32], big: &[u32], edges: &[u32], at: &dyn Fn(u32) -> V2) -> bool {
+        let m = self.m;
+        let own: HashSet<u32> = edges.iter().flat_map(|&c| [c, m.twin[c as usize]]).collect();
+        let rim = |faces: &[u32]| faces.iter().flat_map(|&f| m.corners(f)).filter(|&c| !self.sewn[c] && !own.contains(&(c as u32))).map(|c| [at(c as u32), at(m.next[c])]).collect::<Vec<[V2; 2]>>();
+        let mut a = rim(small);
+        let n = 2.0 * a.len().max(1) as f64;
+        let mid = a.iter().flatten().fold([0.0; 2], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+        // 縮小一點再比，剛好碰到的不算
+        a.iter_mut().flatten().for_each(|p| (0..2).for_each(|k| p[k] = mid[k] + 0.85 * (p[k] - mid[k])));
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        a.iter().flatten().for_each(|p| (0..2).for_each(|k| { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); }));
+        let b: Vec<[V2; 2]> = rim(big).into_iter().filter(|s| (0..2).all(|k| s[0][k].max(s[1][k]) >= lo[k] && s[0][k].min(s[1][k]) <= hi[k])).collect();
+        a.iter().any(|s| b.iter().any(|t| crate::flatten::cross_segments(s[0], s[1], t[0], t[1])))
+    }
+
+    /// 小塊加上大塊靠近接縫的一圈面，攤起來變形夠不夠小。
+    fn probe(&mut self, small: &[u32], b: u32, edges: &[u32], start: &dyn Fn(u32) -> V2) -> bool {
+        let m = self.m;
+        let mut near: Vec<u32> = Vec::new();
+        let mut inside: HashSet<u32> = small.iter().copied().collect();
+        for &c in edges {
+            for c in [c, m.twin[c as usize]] {
+                let f = m.face[c as usize];
+                if inside.insert(f) {
+                    near.push(f);
+                }
+            }
+        }
+        let most = (2 * small.len()).clamp(120, 1500) + near.len();
+        let mut k = 0;
+        while k < near.len() && near.len() < most {
+            for c in m.corners(near[k]).filter(|&c| self.sewn[c]) {
+                let f = m.face[m.twin[c] as usize];
+                if self.chart_of[f as usize] == b && inside.insert(f) {
+                    near.push(f);
+                }
+            }
+            k += 1;
+        }
+        let faces: Vec<u32> = near.into_iter().chain(small.iter().copied()).collect();
+        // 暫時和其他的面分開
+        let rim: Vec<u32> = faces.iter().flat_map(|&f| m.corners(f)).filter(|&c| self.sewn[c] && !inside.contains(&m.face[m.twin[c] as usize])).map(|c| c as u32).collect();
+        self.set_sewn(&rim, false);
+        let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+        let limit = 1.0 + (self.limit(area) - 1.0) * knob("PRB", 1.3);
+        let got = self.solve(&faces, Some(start), &self.effort(limit));
+        self.set_sewn(&rim, true);
+        got.is_some_and(|r| r.1.mean <= limit)
     }
 
     /// 讓 edges 這些邊兩側的 UV 盡量對上的旋轉和位移（小塊 → 大塊）。
@@ -1799,6 +1871,14 @@ impl<'a> Work<'a> {
         for c in faces.iter().flat_map(|&f| m.corners(f)).filter(|&c| self.sewn[c]) {
             if !start.contains(&m.v[m.next[c] as usize]) {
                 out.entry(m.v[c]).or_default().push(c as u32);
+            }
+        }
+        // 左右對稱的，能沿著中線切就沿著中線，不然左右各切一刀會變成兩片
+        if let Some(s) = &self.mirror {
+            let mid = |c: u32| s.corner[c as usize] != NONE && m.v[s.corner[c as usize] as usize] == m.v[c as usize];
+            let line: HashMap<u32, Vec<u32>> = out.iter().map(|(&v, l)| (v, l.iter().copied().filter(|&c| mid(c) && mid(m.next[c as usize])).collect::<Vec<u32>>())).filter(|x| !x.1.is_empty()).collect();
+            if let Some(p) = self.route(&line, &start, &goal) {
+                return Some(p);
             }
         }
         let path = self.route(&out, &start, &goal)?;
@@ -2328,77 +2408,106 @@ impl Ord for Near {
 
 /// 最大流（Dinic），拿來找最便宜的切法。
 pub(crate) struct Flow {
-    head: Vec<Vec<usize>>,
-    to: Vec<usize>,
+    n: usize,
+    /// 第 2k 條是 a→b，第 2k+1 條是 b→a
+    to: Vec<u32>,
     cap: Vec<f64>,
 }
 
 impl Flow {
     pub fn new(n: usize) -> Flow {
-        Flow { head: vec![Vec::new(); n], to: Vec::new(), cap: Vec::new() }
+        Flow { n, to: Vec::new(), cap: Vec::new() }
     }
 
     pub fn link(&mut self, a: usize, b: usize, ab: f64, ba: f64) {
-        self.head[a].push(self.to.len());
-        self.to.push(b);
-        self.cap.push(ab);
-        self.head[b].push(self.to.len());
-        self.to.push(a);
-        self.cap.push(ba);
-    }
-
-    fn levels(&self, s: usize) -> Vec<i32> {
-        let mut level = vec![-1; self.head.len()];
-        level[s] = 0;
-        let mut q = std::collections::VecDeque::from([s]);
-        while let Some(v) = q.pop_front() {
-            for &e in &self.head[v] {
-                if self.cap[e] > 1e-12 && level[self.to[e]] < 0 {
-                    level[self.to[e]] = level[v] + 1;
-                    q.push_back(self.to[e]);
-                }
-            }
-        }
-        level
+        self.to.extend([b as u32, a as u32]);
+        self.cap.extend([ab, ba]);
     }
 
     /// 回傳每個點在不在 s 那一側。
     pub fn cut(&mut self, s: usize, t: usize) -> Vec<bool> {
+        // 每個點的邊排在一起，跑起來快很多
+        let from = |e: usize, to: &[u32]| to[e ^ 1] as usize;
+        let mut first = vec![0usize; self.n + 1];
+        (0..self.to.len()).for_each(|e| first[from(e, &self.to) + 1] += 1);
+        (0..self.n).for_each(|v| first[v + 1] += first[v]);
+        let mut fill = first.clone();
+        let mut list = vec![0u32; self.to.len()];
+        for e in 0..self.to.len() {
+            let v = from(e, &self.to);
+            list[fill[v]] = e as u32;
+            fill[v] += 1;
+        }
+        let mut level = vec![-1i32; self.n];
+        let mut queue: Vec<u32> = Vec::with_capacity(self.n);
+        let mut path: Vec<u32> = Vec::new();
         loop {
-            let level = self.levels(s);
+            level.iter_mut().for_each(|l| *l = -1);
+            queue.clear();
+            queue.push(s as u32);
+            level[s] = 0;
+            let mut k = 0;
+            // 走到終點那一層就夠了
+            while k < queue.len() && !(level[t] >= 0 && level[queue[k] as usize] >= level[t]) {
+                let v = queue[k] as usize;
+                k += 1;
+                for &e in &list[first[v]..first[v + 1]] {
+                    let w = self.to[e as usize] as usize;
+                    if self.cap[e as usize] > 1e-12 && level[w] < 0 {
+                        level[w] = level[v] + 1;
+                        queue.push(w as u32);
+                    }
+                }
+            }
             if level[t] < 0 {
                 return level.iter().map(|&l| l >= 0).collect();
             }
-            let mut it = vec![0; self.head.len()];
-            // 不用遞迴，面很多時才不會爆堆疊
+            // 每個點的邊看到第幾條了
+            fill.copy_from_slice(&first);
+            path.clear();
+            let mut v = s;
             loop {
-                let mut path: Vec<usize> = Vec::new();
-                let mut v = s;
-                while v != t {
-                    if let Some(&e) = self.head[v].get(it[v]) {
-                        if self.cap[e] > 1e-12 && level[self.to[e]] == level[v] + 1 {
-                            path.push(e);
-                            v = self.to[e];
-                        } else {
-                            it[v] += 1;
+                if v == t {
+                    let f = path.iter().map(|&e| self.cap[e as usize]).fold(f64::INFINITY, f64::min);
+                    if !f.is_finite() {
+                        // 兩端直接連在一起，切不開：走得到的都算同一側
+                        let mut k = queue.len().min(k);
+                        while k < queue.len() {
+                            let v = queue[k] as usize;
+                            k += 1;
+                            for &e in &list[first[v]..first[v + 1]] {
+                                let w = self.to[e as usize] as usize;
+                                if self.cap[e as usize] > 1e-12 && level[w] < 0 {
+                                    level[w] = level[v] + 1;
+                                    queue.push(w as u32);
+                                }
+                            }
                         }
-                    } else if let Some(e) = path.pop() {
-                        v = self.to[e ^ 1];
-                        it[v] += 1;
-                    } else {
-                        break;
+                        return level.iter().map(|&l| l >= 0).collect();
                     }
+                    for &e in &path {
+                        self.cap[e as usize] -= f;
+                        self.cap[e as usize ^ 1] += f;
+                    }
+                    // 退回第一條滿了的邊，不用從頭走
+                    let k = path.iter().position(|&e| self.cap[e as usize] <= 1e-12).unwrap_or(0);
+                    v = from(path[k] as usize, &self.to);
+                    path.truncate(k);
+                    continue;
                 }
-                if v != t {
+                if fill[v] < first[v + 1] {
+                    let e = list[fill[v]] as usize;
+                    if self.cap[e] > 1e-12 && level[self.to[e] as usize] == level[v] + 1 {
+                        path.push(e as u32);
+                        v = self.to[e] as usize;
+                    } else {
+                        fill[v] += 1;
+                    }
+                } else if let Some(e) = path.pop() {
+                    v = from(e as usize, &self.to);
+                    fill[v] += 1;
+                } else {
                     break;
-                }
-                let f = path.iter().map(|&e| self.cap[e]).fold(f64::INFINITY, f64::min);
-                if !f.is_finite() {
-                    return self.levels(s).iter().map(|&l| l >= 0).collect();
-                }
-                for &e in &path {
-                    self.cap[e] -= f;
-                    self.cap[e ^ 1] += f;
                 }
             }
         }
@@ -2661,7 +2770,8 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
         // 剩下的時間照大小分，大的先算也不會讓後面的沒時間
         let mut left = left.lock().unwrap();
         let now = Instant::now();
-        let part = (size(i) * threads as f64 / left.max(1e-9)).min(1.0);
+        // 大多用不完，所以先多給一倍；真的用完了，後面的小塊本來就很快
+        let part = (2.0 * size(i) * threads as f64 / left.max(1e-9)).min(1.0);
         *left -= size(i);
         drop(left);
         jobs[i].pieces(o, now + end.saturating_duration_since(now).mul_f64(part))
@@ -2801,12 +2911,14 @@ impl Job {
         // 面多的先照學來的切線分；分成兩三片就夠好了，不用再從小塊慢慢接
         let n = self.faces.len();
         let mut out = Vec::new();
-        if n > 6000 || two_sides(&self.m, &self.all()).is_some() {
+        // 網子從小塊慢慢接會接到天荒地老，照正面、背面、側壁分就好
+        let net = n >= NET_FACES && crate::parts::lattice(&self.m, &self.all());
+        if n > 6000 || net || two_sides(&self.m, &self.all()).is_some() {
             // 還可能要換另一種切法，先留時間給它
             let now = Instant::now();
-            let part = if n > 20000 { end } else { now + end.saturating_duration_since(now).mul_f64(0.7) };
+            let part = if n > 20000 || net { end } else { now + end.saturating_duration_since(now).mul_f64(0.7) };
             out.push(learned(&self.m, o, &self.mirror, part));
-            if n > 20000 || out[0].alive().len() < 4 {
+            if n > 20000 || net || out[0].alive().len() < 4 {
                 return out;
             }
         }
@@ -2915,6 +3027,20 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
             }
             continue;
         }
+        if let Some(ends) = if kind == Kind::Whole { None } else { pill(m, &g) } {
+            next += 3;
+            g.iter().for_each(|&f| out[f as usize] = next);
+            for (i, l) in ends.iter().enumerate() {
+                l.iter().for_each(|&f| out[f as usize] = next - 1 - i as u32);
+            }
+            for &f in &g {
+                for c in m.corners(f) {
+                    m.cost[c] = m.elen[c];
+                    m.seen[c] = m.elen[c];
+                }
+            }
+            continue;
+        }
         if kind != Kind::Whole && crate::parts::strand(m, &g) {
             // 細長條整條一片，接縫藏在背面和底下
             next += 1;
@@ -3006,6 +3132,42 @@ fn crumbs(m: &Mesh, faces: &[u32], out: &mut [u32], same: impl Fn(u32, u32) -> b
             return;
         }
     }
+}
+
+/// 膠囊這種長長的、兩頭圓的封閉形狀，沒有明顯的地方可以切：兩個圓頭各一片，中間繞一圈一片。
+/// 回傳兩個圓頭的面。
+fn pill(m: &Mesh, faces: &[u32]) -> Option<[Vec<u32>; 2]> {
+    if faces.len() < 40 || faces.iter().flat_map(|&f| m.corners(f)).any(|c| m.twin[c] == NONE) {
+        return None;
+    }
+    // 有硬邊的（罐子、螺絲）照硬邊切就好
+    if faces.iter().flat_map(|&f| m.corners(f)).any(|c| m.sharp[c] > 0.55) {
+        return None;
+    }
+    let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+    let k = crate::panels::turned(m, faces, area)?;
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    faces.iter().flat_map(|&f| m.corners(f)).for_each(|c| (0..3).for_each(|i| { let x = m.p[m.v[c] as usize][i]; lo[i] = lo[i].min(x); hi[i] = hi[i].max(x); }));
+    let wide = (hi[(k + 1) % 3] - lo[(k + 1) % 3]).max(hi[(k + 2) % 3] - lo[(k + 2) % 3]);
+    if hi[k] - lo[k] < 1.3 * wide {
+        return None;
+    }
+    let ends = [1.0, -1.0].map(|way| {
+        let l: Vec<u32> = faces.iter().copied().filter(|&f| way * m.normal[f as usize][k] > 0.55).collect();
+        // 只要最靠外面的那一群，中間的凹凸不算
+        islands(m, &l).into_iter().find(|p| p.iter().flat_map(|&f| m.corners(f)).any(|c| { let x = m.p[m.v[c] as usize][k]; if way > 0.0 { x > hi[k] - 1e-6 * wide } else { x < lo[k] + 1e-6 * wide } }))
+    });
+    let [Some(a), Some(b)] = ends else { return None };
+    for l in [&a, &b] {
+        let own: HashSet<u32> = l.iter().copied().collect();
+        let size: f64 = l.iter().map(|&f| m.area[f as usize]).sum();
+        let rim: f64 = l.iter().flat_map(|&f| m.corners(f)).filter(|&c| !own.contains(&m.face[m.twin[c] as usize])).map(|c| m.elen[c]).sum();
+        // 圓頭的邊要乾淨：周長和面積差不多是一個圓
+        if size < 0.02 * area || size > 0.4 * area || rim * rim > 1.5 * 4.0 * std::f64::consts::PI * size {
+            return None;
+        }
+    }
+    Some([a, b])
 }
 
 struct Ball {
@@ -3537,11 +3699,83 @@ fn tree(m: &Mesh, faces: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
+/// 這些面大致朝哪個方向，和朝那邊的面積佔多少。
+fn facing(m: &Mesh, faces: &[u32]) -> (V3, f64) {
+    let (mut c, mut sum, mut area) = ([[0.0; 3]; 3], [0.0; 3], 0.0);
+    for &f in faces {
+        let (n, a) = (m.normal[f as usize], m.area[f as usize]);
+        area += a;
+        (0..9).for_each(|k| c[k / 3][k % 3] += a * n[k / 3] * n[k % 3]);
+        (0..3).for_each(|k| sum[k] += a * n[k]);
+    }
+    let mut axis = [0.31, 0.77, 0.55];
+    for _ in 0..100 {
+        let q = [0, 1, 2].map(|i| dot(c[i], axis));
+        let l = len(q).max(1e-300);
+        axis = q.map(|k| k / l);
+    }
+    if dot(sum, axis) < 0.0 {
+        axis = axis.map(|k| -k);
+    }
+    let front: f64 = faces.iter().filter(|&&f| dot(m.normal[f as usize], axis) > 0.3).map(|&f| m.area[f as usize]).sum();
+    (axis, front / area.max(1e-300))
+}
+
+/// 網子（棧板、籃子、格柵）的側面佔很多時，整面攤開一定擠成一團：
+/// 朝前的一整面、背面、和每個洞的側壁各自分開。不是這種形狀就是 None。
+/// 側壁不多的時候，小洞的側壁跟著正面一起，只把大片的側壁（外框的裙邊）分出去。
+fn layers(m: &Mesh, faces: &[u32]) -> Option<Vec<Vec<u32>>> {
+    if faces.len() < NET_FACES {
+        return None;
+    }
+    if !crate::parts::lattice(m, faces) {
+        return None;
+    }
+    let (axis, front) = facing(m, faces);
+    let deep = front < NET_FRONT;
+    let total: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+    let mut kind: HashMap<u32, u8> = faces.iter().map(|&f| {
+        let k = dot(m.normal[f as usize], axis);
+        (f, if k > 0.5 { 0 } else if k < -0.5 { 1 } else { 2 })
+    }).collect();
+    let split = |kind: &HashMap<u32, u8>| (0..3).flat_map(|k| islands(m, &faces.iter().copied().filter(|f| kind[f] == k).collect::<Vec<u32>>())).collect::<Vec<_>>();
+    // 零星幾個面跟著旁邊
+    for _ in 0..2 {
+        for part in split(&kind) {
+            let own = kind[&part[0]];
+            let area: f64 = part.iter().map(|&f| m.area[f as usize]).sum();
+            if if deep || own != 2 { part.len() > 6 || area > 0.002 * total } else { area > 0.02 * total } {
+                continue;
+            }
+            let mut near = [0.0; 3];
+            for c in part.iter().flat_map(|&f| m.corners(f)).filter(|&c| m.twin[c] != NONE) {
+                if let Some(&k) = kind.get(&m.face[m.twin[c] as usize]) {
+                    near[k as usize] += m.elen[c];
+                }
+            }
+            near[own as usize] = 0.0;
+            if let Some(k) = (0..3).max_by(|&a, &b| near[a].total_cmp(&near[b])).filter(|&k| near[k] > 0.0) {
+                part.iter().for_each(|&f| { kind.insert(f, k as u8); });
+            }
+        }
+    }
+    let out = split(&kind);
+    (out.len() > 1).then_some(out)
+}
+/// 幾個面以上才當成網子處理；朝前的面積超過這個比例就整面攤開
+const NET_FACES: usize = 1500;
+const NET_FRONT: f64 = 0.6;
+/// 大的那一片超過幾個面，接之前先試一小圈
+const PROBE: usize = 1500;
+
 /// 從最像切線的地方把一塊分成差不多大的兩塊。旁邊的小碎片先跟著比較靠近的那一塊；
 /// 分不出兩大塊時，才把小碎片拿掉。
 fn divide(m: &Mesh, faces: &[u32], many: usize) -> Vec<Vec<u32>> {
     if let Some(sides) = two_sides(m, faces) {
         return sides.iter().flat_map(|l| islands(m, l)).collect();
+    }
+    if let Some(parts) = layers(m, faces) {
+        return parts;
     }
     let n = faces.len();
     let t = tree(m, faces);
@@ -3613,6 +3847,39 @@ fn divide(m: &Mesh, faces: &[u32], many: usize) -> Vec<Vec<u32>> {
     out.into_values().collect()
 }
 
+/// 還沒試的一塊。key 是它在切開過程中的位置，用來排順序。
+struct Todo {
+    key: Vec<i32>,
+    faces: Vec<u32>,
+    many: usize,
+}
+
+/// 試著整塊攤開；攤不平就切開，回傳切出來的各塊。
+fn divide_or_open(w: &mut Work, x: &Todo, stop: Instant) -> Vec<Todo> {
+    let m = w.m;
+    // 時間到了就照位置直接攤，不再細分
+    if x.faces.len() < 3 {
+        w.seed(x.faces.clone(), 0);
+        return Vec::new();
+    }
+    if Instant::now() > stop {
+        // 時間到了就不再試整塊：差不多平的面各自成一片，不會碎成一地
+        cluster(m, &x.faces, knob("LATE", 0.22)).into_iter().for_each(|c| w.seed(c, 0));
+        return Vec::new();
+    }
+    if w.open_up(&x.faces) {
+        return Vec::new();
+    }
+    let parts = divide(m, &x.faces, x.many);
+    // 碎片一次比一次拿掉更多
+    let many = if parts.len() > 2 || parts.iter().any(|p| p.len() * 50 < x.faces.len()) { (x.many * 3).min(40) } else { x.many };
+    parts.iter().flat_map(|p| islands(m, p)).enumerate().map(|(i, p)| {
+        let mut key = x.key.clone();
+        key.push(-(i as i32));
+        Todo { key, faces: p, many }
+    }).collect()
+}
+
 /// 切法三：整塊攤不平，就從最像切線的地方一分為二，兩半再各自試。最後把多切的接回來。
 fn learned<'a>(m: &'a Mesh, o: &'a Options, mirror: &Option<std::sync::Arc<Mirror>>, end: Instant) -> Work<'a> {
     let mut w = Work::new(m, o, end);
@@ -3620,20 +3887,55 @@ fn learned<'a>(m: &'a Mesh, o: &'a Options, mirror: &Option<std::sync::Arc<Mirro
     let now = Instant::now();
     let stop = now + end.saturating_duration_since(now).mul_f64(0.65);
     w.end = stop;
-    // 整塊已經試過了，直接分
-    let mut stack: Vec<(Vec<u32>, usize)> = divide(m, &(0..m.area.len() as u32).collect::<Vec<_>>(), 2).into_iter().map(|p| (p, 2)).collect();
-    while let Some((faces, many)) = stack.pop() {
-        // 時間到了就照位置直接攤，不再細分
-        if faces.len() < 3 {
-            w.seed(faces, 0);
-        } else if Instant::now() > stop {
-            // 時間到了就不再試整塊：差不多平的面各自成一片，不會碎成一地
-            cluster(m, &faces, knob("LATE", 0.22)).into_iter().for_each(|c| w.seed(c, 0));
-        } else if !w.open_up(&faces) {
-            let parts = divide(m, &faces, many);
-            // 碎片一次比一次拿掉更多
-            let many = if parts.len() > 2 || parts.iter().any(|p| p.len() * 50 < faces.len()) { (many * 3).min(40) } else { many };
-            stack.extend(parts.iter().flat_map(|p| islands(m, p)).map(|p| (p, many)));
+    // 整塊已經試過了，直接分。分出來的各塊互不相干，幾條執行緒一起試
+    let all: Vec<u32> = (0..m.area.len() as u32).collect();
+    let first: Vec<Todo> = divide(m, &all, 2).into_iter().enumerate().map(|(i, p)| Todo { key: vec![-(i as i32)], faces: p, many: 2 }).collect();
+    let threads = if all.len() > 2000 { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) } else { 1 };
+    // (還沒試的, 正在試的有幾塊)
+    let queue = std::sync::Mutex::new((first, 0usize));
+    let done = std::thread::scope(|t| {
+        let jobs: Vec<_> = (0..threads).map(|_| t.spawn(|| {
+            let mut w = Work::new(m, o, stop);
+            let mut keys: Vec<(Vec<i32>, u32)> = Vec::new();
+            loop {
+                let next = {
+                    let mut q = queue.lock().unwrap();
+                    let next = q.0.pop();
+                    q.1 += next.is_some() as usize;
+                    if next.is_none() && q.1 == 0 {
+                        return (w, keys);
+                    }
+                    next
+                };
+                let Some(x) = next else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let from = w.charts.len();
+                let more = divide_or_open(&mut w, &x, stop);
+                keys.extend((from..w.charts.len()).map(|c| (x.key.clone(), c as u32)));
+                let mut q = queue.lock().unwrap();
+                q.0.extend(more);
+                q.1 -= 1;
+            }
+        })).collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+    });
+    // 收在一起；照固定的順序放，跑幾條執行緒結果都一樣
+    let mut list: Vec<(&Vec<i32>, u32, usize)> = done.iter().enumerate().flat_map(|(i, d)| d.1.iter().map(move |(k, c)| (k, *c, i))).collect();
+    list.sort();
+    for (_, c, i) in list {
+        let from = &done[i].0;
+        if let Some(chart) = &from.charts[c as usize] {
+            let slot = w.charts.len() as u32;
+            for &f in &chart.faces {
+                w.chart_of[f as usize] = slot;
+                for c in m.corners(f) {
+                    w.uv[c] = from.uv[c];
+                    w.sewn[c] = from.sewn[c];
+                }
+            }
+            w.charts.push(Some(chart.clone()));
         }
     }
     w.end = end;

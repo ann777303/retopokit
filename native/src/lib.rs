@@ -13,6 +13,7 @@ mod layout;
 mod panels;
 mod seams;
 mod parts;
+mod shrink;
 mod smooth;
 mod surface;
 mod unwrap;

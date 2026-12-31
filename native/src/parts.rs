@@ -381,6 +381,10 @@ pub fn label(m: &Mesh, groups: &[Vec<u32>], mirror: Option<&Mirror>) -> Vec<u32>
     for g in groups {
         next += 1;
         g.iter().for_each(|&f| out[f as usize] = next);
+        // 洞很多的（棧板、籃子、格柵）不會是生物，不用找手腳，找起來又特別慢
+        if g.len() > 3000 && holes(m, g) > (g.len() as i64 / 350).max(40) {
+            continue;
+        }
         let whole: f64 = g.iter().map(|&f| m.area[f as usize]).sum();
         let mut todo = vec![g.clone()];
         for level in 0..3 {
@@ -429,6 +433,49 @@ pub fn label(m: &Mesh, groups: &[Vec<u32>], mirror: Option<&Mirror>) -> Vec<u32>
         tidy(m, g, &mut out, 0.004 * whole);
     }
     out
+}
+
+/// 有幾個洞：每個穿過去的洞算 2，每圈開口算 1。只是裂開一條縫（點疊著沒有合併）的不算。
+fn holes(m: &Mesh, g: &[u32]) -> i64 {
+    let inside: HashSet<u32> = g.iter().copied().collect();
+    let verts: HashSet<u32> = g.iter().flat_map(|&f| m.corners(f)).map(|c| m.v[c]).collect();
+    let sum: usize = g.iter().map(|&f| m.corners(f).len()).sum();
+    let joined = |c: u32| m.twin[c as usize] != NONE && inside.contains(&m.face[m.twin[c as usize] as usize]);
+    let rim: Vec<u32> = g.iter().flat_map(|&f| m.corners(f)).map(|c| c as u32).filter(|&c| !joined(c)).collect();
+    let shared = sum - rim.len();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut cracks = 0;
+    for &s in &rim {
+        if !seen.insert(s) {
+            continue;
+        }
+        let o = m.p[m.v[s as usize] as usize];
+        let (mut long, mut area) = (0.0, [0.0; 3]);
+        let mut c = s;
+        loop {
+            let (a, b) = (m.p[m.v[c as usize] as usize], m.p[m.v[m.next[c as usize] as usize] as usize]);
+            long += m.elen[c as usize];
+            let k = cross(sub(a, o), sub(b, o));
+            (0..3).for_each(|i| area[i] += 0.5 * k[i]);
+            let mut d = m.next[c as usize];
+            while joined(d) {
+                d = m.next[m.twin[d as usize] as usize];
+            }
+            if d == s || !seen.insert(d) {
+                break;
+            }
+            c = d;
+        }
+        // 圍起來的面積和周長比起來幾乎是零
+        cracks += (12.6 * len(area) < 0.05 * long * long) as i64;
+    }
+    2 - (verts.len() as i64 - (sum - shared / 2) as i64 + g.len() as i64) - cracks
+}
+
+/// 是不是棧板、籃子、格柵這種到處都是洞的。只是破了幾個洞的石頭、肉不算。
+pub fn lattice(m: &Mesh, g: &[u32]) -> bool {
+    let n = holes(m, g);
+    n > 8 && (g.len() as i64) < 350 * n
 }
 
 /// 切完剩下的零星碎片併給旁邊。

@@ -713,6 +713,82 @@ class NativeTest(unittest.TestCase):
                     self.assertLess(abs(u[0] - uv[i][0]) + abs(u[1] - uv[i][1]), 1e-6)
                 i += 1
 
+    def test_unwrap_everyday_shapes(self):
+        """常見的形狀：管壁一片、膠囊分成兩個圓頭加一圈。"""
+        def cut(pts, faces):
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+            self.assertClean(faces, uv)
+            return n, mean, chart
+        # 有厚度的水管：外壁、內壁、上下兩圈
+        ring = [(1.0, -1.0), (1.0, 1.0), (0.8, 1.0), (0.8, -1.0), (1.0, -1.0)]
+        pts, faces = turned(ring[:-1], 20)
+        faces += [[60 + k, k, (k + 1) % 20, 60 + (k + 1) % 20] for k in range(20)]
+        n, mean, chart = cut(pts, faces)
+        self.assertEqual(n, 4)
+        # 膠囊，直的和橫的
+        cap = [(math.sin(math.pi / 2 * i / 6), 1 + math.cos(math.pi / 2 * i / 6)) for i in range(1, 7)]
+        lathe = [(0.0, -2.0)] + [(r, -y) for r, y in cap] + [(r, y) for r, y in cap[::-1]] + [(0.0, 2.0)]
+        pts, faces = turned(lathe, 20)
+        for turn in (lambda p: p, lambda p: (p[1], -p[0], p[2])):
+            n, mean, chart = cut([turn(p) for p in pts], faces)
+            self.assertEqual(n, 3)
+            self.assertLess(mean, 1.08)
+
+    def test_unwrap_dense_lattice(self):
+        """很密的格柵：正面、背面各一整片，洞的側壁分開，而且算得快。"""
+        k, d, cells = 5, 0.6, 5  # 每格邊上幾段、多深、一邊幾格
+        pts, index, faces = [], {}, []
+
+        def at(x, y, z):
+            key = (round(x, 6), round(y, 6), round(z, 6))
+            if key not in index:
+                index[key] = len(pts)
+                pts.append((x, z, -y))
+            return index[key]
+
+        n = cells * 2 + 1  # 實心、洞、實心、洞……
+        solid = [[i % 2 == 0 or j % 2 == 0 for j in range(n)] for i in range(n)]
+        full = lambda i, j: 0 <= i < n and 0 <= j < n and solid[i][j]
+        for i in range(n):
+            for j in range(n):
+                if not solid[i][j]:
+                    continue
+                for a in range(k):
+                    for b in range(k):
+                        q = [(i + (a + s) / k, j + (b + t) / k) for s, t in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                        faces.append([at(x, y, d) for x, y in q])
+                        faces.append([at(x, y, 0.0) for x, y in q[::-1]])
+                for (di, dj), (p, r) in (((1, 0), ((1, 0), (1, 1))), ((-1, 0), ((0, 1), (0, 0))), ((0, 1), ((1, 1), (0, 1))), ((0, -1), ((0, 0), (1, 0)))):
+                    if full(i + di, j + dj):
+                        continue
+                    for a in range(k):
+                        u, v = [(i + p[0] + (r[0] - p[0]) * s / k, j + p[1] + (r[1] - p[1]) * s / k) for s in (a, a + 1)]
+                        faces.append([at(u[0], u[1], 0.0), at(v[0], v[1], 0.0), at(v[0], v[1], d), at(u[0], u[1], d)])
+        t = time.time()
+        uv, chart, count, mean, part = CORE.unwrap(pts, [4] * len(faces), [i for f in faces for i in f], 1.12)
+        self.assertLess(time.time() - t, 20.0)
+        for side in (0.0, d):
+            flat = [f for f, l in enumerate(faces) if all(abs(pts[i][1] - side) < 1e-9 for i in l)]
+            self.assertEqual(len(set(chart[f] for f in flat)), 1)
+        self.assertLessEqual(count, 2 + 4 * (cells * cells + 1))
+
+    def test_loose_edges(self):
+        """點疊在一起但沒有合併的邊數得出來。"""
+        pts, faces = turned([(1.0, 0.0), (1.0, 1.0), (1.0, 2.0)], 12)
+        counts, ids = [4] * 24, [i for f in faces for i in f]
+        self.assertEqual(rk.loose_edges(pts, counts, ids), 0)
+        # 上半圈換成自己的一份點
+        more = {}
+        for f in range(12, 24):
+            for k in range(4 * f, 4 * f + 4):
+                if ids[k] not in more:
+                    more[ids[k]] = len(pts)
+                    pts.append(pts[ids[k]])
+                ids[k] = more[ids[k]]
+        self.assertEqual(rk.loose_edges(pts, counts, ids), 12)
+        self.assertIn(u"12 條邊", rk._report_unwrap([(3, 1.0, 1, 12)], [], u"好了"))
+        self.assertNotIn(u"條邊", rk._report_unwrap([(3, 1.0, 1, 0)], [], u"好了"))
+
     def test_unwrap_reversed_faces(self):
         """法線整個反過來的模型，UV 照原本的法線看也要是正的。"""
         pts, faces = beveled_box()

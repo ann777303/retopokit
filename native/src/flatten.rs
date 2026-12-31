@@ -546,6 +546,16 @@ fn convex(patch: &Patch, shape: impl Fn(&[u32], &[f64]) -> Option<Vec<V2>>) -> O
 
 /// 離邊界最遠、最凸出的頂點（頭頂、耳朵尖、手指尖），從邊界切到那裡最能減少變形。
 pub fn tip(patch: &Patch) -> Option<usize> {
+    if patch.tris.len() > dense() {
+        let small = crate::shrink::Small::new(patch, dense());
+        if small.patch.tris.len() < patch.tris.len() {
+            return tip_of(&small.patch).map(|i| small.keep[i] as usize);
+        }
+    }
+    tip_of(patch)
+}
+
+fn tip_of(patch: &Patch) -> Option<usize> {
     let x = tutte(patch)?;
     let mut s = vec![[0.0; 2]; x.len()];
     for t in &patch.tris {
@@ -576,6 +586,33 @@ pub struct Effort {
 /// 攤平。start 是起點（可以有翻面，會先試著救）。沒給起點就先照原本的形狀展開，不行再從圓形開始。
 /// 失敗、或自己疊在一起，回傳 None。
 pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option<(Vec<V2>, Quality)> {
+    if patch.tris.len() > dense() && !effort.net && effort.target > 0.0 {
+        let small = crate::shrink::Small::new(patch, (patch.tris.len() / 10).max(crate::unwrap::knob("GOAL", 2000.0) as usize));
+        if small.patch.tris.len() * 2 < patch.tris.len() {
+            let from = start.as_ref().filter(|s| s.len() == patch.pos.len()).map(|s| small.pick(s));
+            let (x, q) = attempt(&small.patch, from, effort, true)?;
+            let x = small.spread(&x);
+            if q.mean > 1.0 + 2.0 * (effort.target - 1.0) {
+                return Some((x, q));
+            }
+            let tris = rest(patch);
+            let mut sys = System::new(patch.pos.len(), &tris);
+            if let Some(x) = settle(patch, &tris, &mut sys, x, true) {
+                return descend(patch, &tris, &mut sys, x, effort, 2).filter(|r| !overlaps(patch, &r.0));
+            }
+        }
+    }
+    attempt(patch, start, effort, false)
+}
+
+/// 超過幾個三角形就先在簡化的上面試
+fn dense() -> usize {
+    crate::unwrap::knob("DENSE", 6000.0) as usize
+}
+
+/// loose 時不檢查有沒有自己疊在一起：簡化過的邊界會稍微歪掉，剛好貼在一起的兩邊會誤判成重疊。
+fn attempt(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort, loose: bool) -> Option<(Vec<V2>, Quality)> {
+    let apart = |x: &[V2]| loose || !overlaps(patch, x);
     let tris = rest(patch);
     let n = patch.pos.len();
     let mut sys = System::new(n, &tris);
@@ -585,11 +622,11 @@ pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option
     if let Some(s) = given {
         if effort.net {
             let r = stretch_net(patch, tris, s, effort);
-            return r.filter(|r| !overlaps(patch, &r.0));
+            return r.filter(|r| apart(&r.0));
         }
         if let Some(x) = settle(patch, &tris, &mut sys, s, effort.target > 0.0) {
             let r = descend(patch, &tris, &mut sys, x, effort, 2);
-            return r.filter(|r| !overlaps(patch, &r.0));
+            return r.filter(|r| apart(&r.0));
         }
         if effort.target > 0.0 {
             return None;
@@ -599,7 +636,7 @@ pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option
         let s = settle(patch, &tris, &mut sys, u, true);
         if let Some(x) = s {
             if let Some(r) = descend(patch, &tris, &mut sys, x, effort, 2) {
-                if !overlaps(patch, &r.0) {
+                if apart(&r.0) {
                     if effort.target == 0.0 || r.1.mean < 1.0 + 2.0 * (effort.target - 1.0) {
                         return Some(r);
                     }
@@ -610,7 +647,7 @@ pub fn flatten(patch: &Patch, start: Option<Vec<V2>>, effort: &Effort) -> Option
     }
     let x = tutte(patch);
     let r = x.and_then(|x| descend(patch, &tris, &mut sys, x, effort, 5));
-    let r = r.filter(|r| !overlaps(patch, &r.0));
+    let r = r.filter(|r| apart(&r.0));
     match (r, spare) {
         (Some(a), Some(b)) => Some(if a.1.mean <= b.1.mean { a } else { b }),
         (a, b) => a.or(b),
@@ -1217,7 +1254,7 @@ pub fn flatten_apart(patch: &Patch, effort: &Effort) -> Option<(Vec<V2>, Quality
     None
 }
 
-fn cross_segments(a: V2, b: V2, c: V2, d: V2) -> bool {
+pub fn cross_segments(a: V2, b: V2, c: V2, d: V2) -> bool {
     let o = |p: V2, q: V2, r: V2| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
     let (o1, o2, o3, o4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
     (o1 > 0.0) != (o2 > 0.0) && (o3 > 0.0) != (o4 > 0.0)

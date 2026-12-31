@@ -3426,8 +3426,35 @@ def _has_history(obj):
     return bool(cmds.listConnections(_mesh_shape(obj) + ".inMesh", source=True, destination=False))
 
 
+def loose_edges(points, counts, ids):
+    """看起來接在一起、其實沒有焊起來的邊有幾條：兩條開口邊的位置一樣，方向相反。"""
+    size = max(max(p[k] for p in points) - min(p[k] for p in points) for k in range(3)) or 1.0
+    owner, edges, i = {}, {}, 0
+    for c in counts:
+        f = ids[i:i + c]
+        i += c
+        for a, b in zip(f, f[1:] + f[:1]):
+            k = (min(a, b), max(a, b))
+            owner[k] = owner.get(k, 0) + 1
+            edges[k] = (a, b)
+    spot = lambda v: tuple(int(round(x / size * 1e6)) for x in points[v])
+    seen, n = {}, 0
+    for k, c in owner.items():
+        if c != 1:
+            continue
+        a, b = [spot(v) for v in edges[k]]
+        if a == b:
+            continue
+        if seen.get((b, a)):
+            seen[(b, a)] -= 1
+            n += 1
+        else:
+            seen[(a, b)] = seen.get((a, b), 0) + 1
+    return n
+
+
 def _smart_unwrap(obj):
-    """用 Rust 自動拆 UV 並寫回去。回傳 (片數, 平均拉伸, 組數)；沒有元件時回傳 None。"""
+    """用 Rust 自動拆 UV 並寫回去。回傳 (片數, 平均拉伸, 組數, 沒焊起來的邊數)；沒有元件時回傳 None。"""
     core = native_core()
     if not core:
         return None
@@ -3440,7 +3467,7 @@ def _smart_unwrap(obj):
     except NativeError:
         return None  # 這個模型算不了，不代表元件壞了；改用 Maya 內建的
     _write_corner_uvs(obj, counts, ids, chart, uv)
-    return n, mean, len(set(part))
+    return n, mean, len(set(part)), loose_edges(points, counts, ids)
 
 
 def _unfold(obj):
@@ -3638,8 +3665,12 @@ def _report_unwrap(done, old, verb):
     n, parts = sum(d[0] for d in done), sum(d[2] for d in done)
     what = u"%d 組、%d 片" % (parts, n) if SETTINGS["uv_kind"] and parts > 1 else u"%d 片" % n
     worst = max(d[1] for d in done)
-    return u"%s：%s，平均拉伸 %d%%。接縫不滿意就調「少切／多切」再按一次，或手動切開、縫合" % (
+    text = u"%s：%s，平均拉伸 %d%%。接縫不滿意就調「少切／多切」再按一次，或手動切開、縫合" % (
         verb, what, round((worst - 1.0) * 100))
+    loose = sum(d[3] for d in done)
+    if loose > 3:
+        text += u"。這個模型有 %d 條邊的點疊在一起但沒有合併，那些地方一定會切開；先選起來按 Edit Mesh → Merge 再拆，片數會少" % loose
+    return text
 
 
 def uv_auto_seams(*_):
