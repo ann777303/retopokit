@@ -9,6 +9,7 @@ mod face_geom;
 mod factor;
 mod flatten;
 mod geom;
+mod layout;
 mod panels;
 mod seams;
 mod parts;
@@ -246,6 +247,24 @@ pub unsafe extern "C" fn rk_unwrap(
         output(part, n_faces)?.copy_from_slice(&r.part);
         *mean.as_mut()? = r.mean;
         Some(r.charts as i64)
+    })
+}
+
+/// 排版：轉正、相連的片排在旁邊、大小統一，排進 0～1。uv 是每個面角的座標，直接改寫。
+/// owner 是每個面屬於哪個物件，gap 是間距佔貼圖邊長的比例。回傳有幾片。
+///
+/// # Safety
+/// 陣列長度的規則和 rk_unwrap 一樣，owner 要有 n_faces 個；names 是空指標或 n_ids 個。
+#[no_mangle]
+pub unsafe extern "C" fn rk_layout(points: *const f64, n_points: usize, counts: *const i32, n_faces: usize, ids: *const i32, n_ids: usize, owner: *const i32, names: *const i32, gap: f64, turn: i32, uv: *mut f64) -> i64 {
+    guard(|| {
+        let ids = input(ids, n_ids)?;
+        if !valid_ids(ids, n_points) {
+            return None;
+        }
+        let names = if names.is_null() { None } else { Some(from_raw_parts(names, n_ids)) };
+        let n = layout::arrange(input(points as *const V3, n_points)?, input(counts, n_faces)?, ids, input(owner, n_faces)?, names, gap, turn != 0, output(uv as *mut [f64; 2], n_ids)?)?;
+        Some(n as i64)
     })
 }
 

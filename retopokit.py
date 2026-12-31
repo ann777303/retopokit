@@ -50,7 +50,7 @@ try:
 except Exception:
     np = None
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 
 # 自動更新來源（GitHub 公開 repo 的 main 分支）
 UPDATE_BASE = "https://raw.githubusercontent.com/ann777303/retopokit/main/"
@@ -95,6 +95,7 @@ SETTINGS = {
     "uv_kind": 1,           # 一鍵拆 UV 怎麼分組（UV_KINDS）
     "uv_equal": False,      # 方正化時每格一樣大（不管 3D 的比例）
     "uv_together": True,    # 選了好幾個物件時排進同一張 UV（共用一張貼圖）
+    "uv_paint": True,       # 排版時好畫優先（朝上、相連的排在旁邊）；關掉就用 Maya 的省空間排法
     "bridge_div": 0,        # 接橋中間加幾段（0 = 自動）
     "ref_height": 0.0,      # 三視圖：角色高度（0 = 依模型或 10）
     "ref_distance": 0.0,    # 三視圖：參考圖離中心多遠（0 = 自動）
@@ -214,6 +215,7 @@ class NativeCore(object):
                               size, c.c_double], c.c_int64),
                 ("rk_unwrap", [dbl, size, i32, size, i32, size, c.c_double, c.c_int32, c.c_int32,
                                c.c_double, dbl, i32, i32, dbl], c.c_int64),
+                ("rk_layout", [dbl, size, i32, size, i32, size, i32, i32, c.c_double, c.c_int32, dbl], c.c_int64),
                 ("rk_face_template", [c.POINTER(size)], ptr),
                 ("rk_face_start", [dbl, c.c_int32, i32, c.c_int32, c.c_int32, c.c_double, i32, dbl, c.c_int32,
                                    c.c_int32], ptr),
@@ -270,6 +272,19 @@ class NativeCore(object):
         if n < 0:
             raise NativeError(u"unwrap")
         return _rows(uv, 2), list(chart), n, mean[0], list(part)
+
+    def layout(self, points, counts, ids, uv, owner=None, names=None, gap=0.004, turn=True):
+        """排版：每片轉正、3D 相連的片排在旁邊、大小統一，排進 0～1。uv 是每個面角的座標。
+        owner：每個面屬於哪個物件；names：每個面角的 UV 編號（沒給就看座標）；gap：間距佔貼圖邊長的比例。
+        回傳 (每個面角的新座標, 片數)。"""
+        p, cnt, idx, u = _doubles(points), _ints(counts), _ints(ids), _doubles(uv)
+        own = _ints(owner if owner is not None else [0] * len(cnt))
+        ref = _ints(names) if names is not None else None
+        n = self.lib.rk_layout(_ptr(p), len(points), _ptr(cnt), len(cnt), _ptr(idx), len(idx), _ptr(own),
+                               _ptr(ref) if ref is not None else None, gap, 1 if turn else 0, _ptr(u))
+        if n < 0:
+            raise NativeError(u"layout")
+        return _rows(u, 2), n
 
     def face_template(self):
         """自動做頭的模板：每種密度的面和選取集、標記點在哪些頂點。"""
@@ -3560,13 +3575,54 @@ def _layout_together(objs):
         _move_uvs(o, scale, x - lo[0] * scale, y - lo[1] * scale)
 
 
+def _layout_paint(objs):
+    """好畫的排法：每片朝上，3D 相連的部位照攤開的樣子排在旁邊，全部的格子一樣大。
+    好幾個物件會排進同一張。做不到就回傳 False，由呼叫端改用 Maya 的排法。"""
+    core = native_core() if SETTINGS["uv_paint"] else None
+    if not core or any(_has_history(o) or not _has_uvs(o) for o in objs):
+        return False  # 有歷史（例如已經綁骨架）時 UV 不能整批寫
+    points, counts, ids, uv, owner, names, first = [], [], [], [], [], [], []
+    for k, o in enumerate(objs):
+        fn = om.MFnMesh(_dag(_mesh_shape(o)))
+        base, start = len(points), max(names) + 1 if names else 0
+        first.append((len(ids), start))
+        points += [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld)]
+        us, vs = fn.getUVs()
+        uc, ui = fn.getAssignedUVs()
+        i = 0
+        for f, c in enumerate(uc):
+            if c < 3:
+                i += c
+                continue
+            counts.append(c)
+            owner.append(k)
+            ids += [base + v for v in fn.getPolygonVertices(f)]
+            names += [start + n for n in ui[i:i + c]]
+            uv += [(us[n], vs[n]) for n in ui[i:i + c]]
+            i += c
+    if not counts:
+        return False
+    try:
+        new, _ = core.layout(points, counts, ids, uv, owner, names,
+                             float(SETTINGS["uv_pad_px"]) / float(SETTINGS["uv_res"]))
+    except NativeError:
+        return False
+    for k, o in enumerate(objs):
+        i, start = first[k]
+        end = first[k + 1][0] if k + 1 < len(objs) else len(ids)
+        _set_uvs(o, dict((n - start, p) for n, p in zip(names[i:end], new[i:end])))
+    return True
+
+
 def _layout_all(objs):
     """排版選取的物件。回傳是不是排進同一張。"""
     if len(objs) > 1 and SETTINGS["uv_together"]:
-        _layout_together(objs)
+        if not _layout_paint(objs):
+            _layout_together(objs)
         return True
     for o in objs:
-        _layout(o)
+        if not _layout_paint([o]):
+            _layout(o)
     return False
 
 
@@ -3670,7 +3726,7 @@ def uv_optimize(*_):
 
 def uv_layout(*_):
     objs = uv_targets()
-    if not objs or not _ensure_unfold3d():
+    if not objs or not (SETTINGS["uv_paint"] and native_core() or _ensure_unfold3d()):
         return
     res = int(SETTINGS["uv_res"])
 
@@ -3690,7 +3746,7 @@ def uv_auto(*_):
     maya_ok = _ensure_unfold3d()
     if not maya_ok and not native_core():
         return
-    shared = maya_ok and len(objs) > 1 and SETTINGS["uv_together"]
+    shared = len(objs) > 1 and SETTINGS["uv_together"] and (maya_ok or SETTINGS["uv_paint"])
 
     def go():
         done, old = [], []
@@ -3703,13 +3759,13 @@ def uv_auto(*_):
                 elif maya_ok:
                     old.append(_auto_seam(o))
                     _unfold(o)
-                if maya_ok and not shared:
+                if not shared and not _layout_paint([o]) and maya_ok:
                     try:
                         _layout(o)
                     except Exception:
                         if not r:  # 新拆法本來就排進 0～1 了，排不了更密也能用
                             raise
-            if shared:
+            if shared and not _layout_paint(objs) and maya_ok:
                 _layout_together(objs)
         finally:
             cmds.waitCursor(state=False)
@@ -7193,6 +7249,12 @@ if QtWidgets is not None:
             self.chk_together.setChecked(SETTINGS["uv_together"])
             self.chk_together.toggled.connect(lambda v: SETTINGS.__setitem__("uv_together", v))
             lay.addWidget(_hrow(32, self.chk_together, "stretch"))
+            self.chk_paint = QtWidgets.QCheckBox(u"好畫優先（朝上、相連的排一起）")
+            self.chk_paint.setToolTip(u"勾選：每一片朝上，模型上相連的部位排在旁邊，左右對稱的放一起，畫材質時好找。\n"
+                                      u"不勾：用 Maya 的排法，只求塞得最滿，方向和位置比較亂")
+            self.chk_paint.setChecked(SETTINGS["uv_paint"])
+            self.chk_paint.toggled.connect(lambda v: SETTINGS.__setitem__("uv_paint", v))
+            lay.addWidget(_hrow(32, self.chk_paint, "stretch"))
 
             lay.addSpacing(8)
             lay.addWidget(StepHeader(4, u"檢查", u"貼上棋盤格：格子大小一致、沒有拉長就是好的 UV"))

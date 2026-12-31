@@ -486,6 +486,171 @@ class NativeTest(unittest.TestCase):
                         faces.append([at(p[0], p[1], 0), at(q[0], q[1], 0), at(q[0], q[1], 1), at(p[0], p[1], 1)])
         self.assertLessEqual(run(pts, faces, kind=0)[0], 4)
 
+    def stretches(self, pts, faces, uv):
+        """每個三角形最多被拉幾倍（整體縮放歸一）和它的面積。"""
+        out, k = [], 0
+        for f in faces:
+            for i in range(1, len(f) - 1):
+                a, b = rk.v_sub(pts[f[i]], pts[f[0]]), rk.v_sub(pts[f[i + 1]], pts[f[0]])
+                l = rk.v_len(a)
+                x, y = rk.v_dot(a, b) / l, rk.v_len(rk.v_cross(a, b)) / l
+                p, q = [uv[k + i][j] - uv[k][j] for j in (0, 1)], [uv[k + i + 1][j] - uv[k][j] for j in (0, 1)]
+                m = [[p[j] / l, (q[j] - p[j] * x / l) / y] for j in (0, 1)]
+                e, d = sum(v * v for r in m for v in r), abs(m[0][0] * m[1][1] - m[0][1] * m[1][0])
+                r = math.sqrt(max(0.0, e * e - 4 * d * d))
+                out.append((math.sqrt((e + r) / 2), math.sqrt(max(1e-30, (e - r) / 2)), 0.5 * l * y))
+            k += len(f)
+        size = math.sqrt(sum(s * t * a for s, t, a in out) / sum(a for _, _, a in out))
+        return [(max(s / size, size / t), a) for s, t, a in out]
+
+    def test_unwrap_has_no_local_stretch(self):
+        """不只平均，最糟的那一小塊也不能拉太多。"""
+        # 很長、倒角很細的棒子：以前細面會被放大好幾倍
+        ring = []
+        for cx, cy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+            for k in range(5):
+                a = math.atan2(cy, cx) - math.pi / 4 + k * math.pi / 8
+                ring.append((0.5 * cx + 0.01 * math.cos(a), 0.5 * cy + 0.01 * math.sin(a)))
+        n = len(ring)
+        pts = [(x, y, z) for z in (0.0, 60.0) for x, y in ring]
+        faces = [[i, (i + 1) % n, n + (i + 1) % n, n + i] for i in range(n)] + [list(range(n))[::-1], list(range(n, 2 * n))]
+        uv = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)[0]
+        self.assertClean(faces, uv)
+        self.assertLess(max(s for s, _ in self.stretches(pts, faces, uv)), 1.05)
+        # 長了一根角的平面：變形集中在角的根部，要多切一刀而不是硬拉
+        m = 24
+        pts = [(i / 4.0, 6.0 * math.exp(-((i - 12) ** 2 + (j - 12) ** 2) / 6.0), j / 4.0) for j in range(m + 1) for i in range(m + 1)]
+        faces = [[j * (m + 1) + i, (j + 1) * (m + 1) + i, (j + 1) * (m + 1) + i + 1, j * (m + 1) + i + 1] for j in range(m) for i in range(m)]
+        uv = CORE.unwrap(pts, [4] * len(faces), [i for f in faces for i in f], 1.12)[0]
+        self.assertClean(faces, uv)
+        worst, left, top = sorted(self.stretches(pts, faces, uv), reverse=True), 0.0, 0.0
+        whole = 0.05 * sum(a for _, a in worst)
+        for s, a in worst:
+            k = min(a, whole - left)
+            left, top = left + k, top + s * k
+        self.assertLess(top / whole, 1.45)
+
+    def test_unwrap_straightens_bands(self):
+        """上下差不多寬的一圈攤成長方形；太斜的保持扇形，不硬拉。"""
+        for top, box in ((1.0, True), (0.88, True), (0.6, False)):
+            pts, faces = tube(lambda a, b: ((1 + (top - 1) * b) * math.cos(2 * math.pi * a), 1.5 * b,
+                                            -(1 + (top - 1) * b) * math.sin(2 * math.pi * a)), 32, 6)
+            pts, faces = pts, [f for f in faces if len(f) == 4]  # 不要蓋子
+            uv, chart, n, mean, part = CORE.unwrap(pts, [4] * len(faces), [i for f in faces for i in f], 1.12)
+            self.assertClean(faces, uv)
+            self.assertLess(mean, 1.06)
+            for c in range(n):
+                q = [uv[4 * k + i] for k in range(len(faces)) if chart[k] == c for i in range(4)]
+                area = 0.5 * abs(sum((q[k][0] * q[k + 1][1] - q[k + 1][0] * q[k][1]) if k % 4 < 3 else
+                                     (q[k][0] * q[k - 3][1] - q[k - 3][0] * q[k][1]) for k in range(len(q))))
+                w, h = [max(p[j] for p in q) - min(p[j] for p in q) for j in (0, 1)]
+                (self.assertGreater if box else self.assertLess)(area / (w * h), 0.995 if box else 0.95)
+
+    def test_layout_is_easy_to_paint(self):
+        """排版：朝上、相連的在旁邊、不重疊、大小統一。"""
+        pts, faces = beveled_box()
+        pts = [(x, 2 * y, z) for x, y, z in pts]
+        counts, ids = [len(f) for f in faces], [i for f in faces for i in f]
+        uv, chart, n, mean, part = CORE.unwrap(pts, counts, ids, 1.12)
+        # 兩個一樣的物件一起排，先把每一片亂轉、亂放大
+        both, turned, owner = pts + [(x + 5, y, z) for x, y, z in pts], [], []
+        for k in range(2):
+            i = 0
+            for f, c in zip(faces, chart):
+                a, s = 1.0 + c + 3 * k, 1.0 + 0.5 * c
+                for _ in f:
+                    u, v = uv[i]
+                    turned.append((s * (math.cos(a) * u - math.sin(a) * v) + 50 * (c + n * k), s * (math.sin(a) * u + math.cos(a) * v)))
+                    i += 1
+                owner.append(k)
+        new, m = CORE.layout(both, counts * 2, ids + [i + len(pts) for i in ids], turned, owner, gap=0.004)
+        self.assertEqual(m, 2 * n)
+        self.assertGreaterEqual(min(min(p) for p in new), 0.0)
+        self.assertLessEqual(max(max(p) for p in new), 1.0)
+        both_faces = faces + [[i + len(pts) for i in f] for f in faces]
+        self.assertClean(both_faces, new)
+        self.assertLess(rk.uv_shared([[[new[j] for j in r] for r in rows] for rows in self.per_chart(both_faces, chart + [c + n for c in chart])], 512), 0.001)
+        self.assertLess(max(s for s, _ in self.stretches(both, both_faces, new)), 1.2)  # 每一片大小一致
+        k = 0
+        for f in both_faces:
+            for i in range(len(f)):
+                j = (i + 1) % len(f)
+                d = rk.v_sub(both[f[j]], both[f[i]])
+                if abs(d[1]) > 1.5:  # 直的長邊：UV 也要是直的，而且上下沒有顛倒
+                    a, b = new[k + i], new[k + j]
+                    self.assertLess(abs(b[0] - a[0]), 0.02 * abs(b[1] - a[1]))
+                    self.assertGreater((b[1] - a[1]) * d[1], 0)
+            k += len(f)
+
+    @staticmethod
+    def per_chart(faces, chart):
+        out, k = {}, 0
+        for f, c in zip(faces, chart):
+            out.setdefault(c, []).append(range(k, k + len(f)))
+            k += len(f)
+        return list(out.values())
+
+    def test_layout_through_plugin(self):
+        """外掛那一段：從網格讀 UV、排好、照 UV 編號寫回去（用假的 Maya 網格）。"""
+        pts, faces = beveled_box()
+
+        class Point(object):
+            def __init__(self, p):
+                self.x, self.y, self.z = p
+
+        class Mesh(object):
+            def __init__(self, shift):
+                self.pts = [(x + shift, y, z) for x, y, z in pts]
+                uv, chart, _, _, _ = CORE.unwrap(self.pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+                names, self.uvs, self.ids, k = {}, [], [], 0
+                for f, c in zip(faces, chart):
+                    for i in f:
+                        if (i, c) not in names:
+                            names[i, c] = len(self.uvs)
+                            self.uvs.append(uv[k])
+                        self.ids.append(names[i, c])
+                        k += 1
+
+            def getPoints(self, _):
+                return [Point(p) for p in self.pts]
+
+            def getUVs(self):
+                return [u for u, _ in self.uvs], [v for _, v in self.uvs]
+
+            def getAssignedUVs(self):
+                return [len(f) for f in faces], self.ids
+
+            def getPolygonVertices(self, f):
+                return faces[f]
+        meshes = {"a": Mesh(0.0), "b": Mesh(4.0)}
+        wrote = {}
+        keep = dict((k, getattr(rk, k)) for k in ("om", "_dag", "_mesh_shape", "_has_history", "_has_uvs", "_set_uvs", "native_core"))
+
+        class Om(object):
+            MFnMesh = staticmethod(lambda o: meshes[o])
+
+            class MSpace(object):
+                kWorld = 0
+        try:
+            rk.om, rk._dag, rk._mesh_shape = Om, lambda x: x, lambda x: x
+            rk._has_history, rk._has_uvs, rk.native_core = lambda o: False, lambda o: True, lambda: CORE
+            rk._set_uvs = lambda o, new: wrote.__setitem__(o, new)
+            self.assertTrue(rk._layout_paint(["a", "b"]))
+            rk._has_history = lambda o: True
+            self.assertFalse(rk._layout_paint(["a"]))  # 有歷史的交給 Maya
+        finally:
+            for k, v in keep.items():
+                setattr(rk, k, v)
+        polys = []
+        for o in ("a", "b"):
+            self.assertEqual(sorted(wrote[o]), list(range(len(meshes[o].uvs))))
+            it, rows = iter(meshes[o].ids), []
+            for f in faces:
+                rows.append([wrote[o][next(it)] for _ in f])
+            polys.append(rows)
+        self.assertTrue(all(0 <= x <= 1 for rows in polys for r in rows for p in r for x in p))
+        self.assertLess(rk.uv_shared(polys, 512), 0.001)
+
     def test_unwrap_big_meshes_in_time(self):
         # 一大片平的面以前要算好幾分鐘
         def wave(a, b):

@@ -458,6 +458,12 @@ fn signed_volume(t: &[u32; 3], x: &[V2]) -> bool {
 
 /// 邊界攤成圓形、裡面取平均：一定不會翻面，但變形很大，只拿來當起點。
 fn tutte(patch: &Patch) -> Option<Vec<V2>> {
+    convex(patch, |_, _| None)
+}
+
+/// 外圈（最長的那一圈）放在凸的形狀上，裡面每個點放在鄰居的平均。
+/// shape 收 (外圈的點, 每一段 3D 長度)，回傳要放哪裡；None 就放成圓。
+fn convex(patch: &Patch, shape: impl Fn(&[u32], &[f64]) -> Option<Vec<V2>>) -> Option<Vec<V2>> {
     let n = patch.pos.len();
     let length = |l: &Vec<u32>| -> f64 {
         (0..l.len()).map(|i| len(sub(patch.pos[l[(i + 1) % l.len()] as usize], patch.pos[l[i] as usize]))).sum()
@@ -480,9 +486,10 @@ fn tutte(patch: &Patch) -> Option<Vec<V2>> {
         .collect();
     let sum: f64 = seg.iter().sum();
     let mut acc = 0.0;
+    let given = shape(lp, &seg);
     for (i, &v) in lp.iter().enumerate() {
         let a = std::f64::consts::TAU * acc / sum;
-        x[v as usize] = [radius * a.cos(), radius * a.sin()];
+        x[v as usize] = given.as_ref().map_or([radius * a.cos(), radius * a.sin()], |g| g[i]);
         fixed[v as usize] = true;
         acc += seg[i];
     }
@@ -876,6 +883,243 @@ fn crossings(patch: &Patch, x: &[V2], first: bool) -> Option<Vec<u32>> {
     hit.sort_unstable();
     hit.dedup();
     Some(hit)
+}
+
+/// 差不多直的邊拉成真的水平或垂直，畫材質、對齊花紋比較方便。x 要先轉正。
+/// 只動偏一點點的邊；拉直後變形超過 limit、翻面或重疊就不要。
+pub fn squared(patch: &Patch, x: &[V2], limit: f64, until: std::time::Instant) -> Option<(Vec<V2>, Quality)> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    x.iter().for_each(|p| (0..2).for_each(|k| { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); }));
+    let size = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+    // 每一條要拉直的邊：(0 垂直、1 水平, 上面的點)
+    let mut lines: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut bent = 0.0;
+    for l in &patch.loops {
+        let p: Vec<V2> = l.iter().map(|&v| x[v as usize]).collect();
+        let n = p.len();
+        if n < 4 {
+            continue;
+        }
+        let around: f64 = (0..n).map(|i| (p[(i + 1) % n][0] - p[i][0]).hypot(p[(i + 1) % n][1] - p[i][1])).sum();
+        let near = (0.03 * size).min(0.04 * around);
+        // 從離中心最遠的點開始，把一圈簡化成幾條大邊
+        let mid = p.iter().fold([0.0; 2], |s, q| [s[0] + q[0] / n as f64, s[1] + q[1] / n as f64]);
+        let far = |o: V2| (0..n).max_by(|&a, &b| (p[a][0] - o[0]).hypot(p[a][1] - o[1]).total_cmp(&(p[b][0] - o[0]).hypot(p[b][1] - o[1])).then(b.cmp(&a))).unwrap();
+        let a = far(mid);
+        let b = far(p[a]);
+        let at = |i: usize| p[(a + i) % n];
+        let (mut keep, mut todo) = (vec![0, n], vec![(0, (b + n - a) % n), ((b + n - a) % n, n)]);
+        keep.push((b + n - a) % n);
+        while let Some((s, e)) = todo.pop() {
+            if e < s + 2 {
+                continue;
+            }
+            let (u, v) = (at(s), at(e));
+            let d = [v[0] - u[0], v[1] - u[1]];
+            let long = d[0].hypot(d[1]).max(1e-300);
+            let off = |i: usize| { let q = at(i); ((q[0] - u[0]) * d[1] - (q[1] - u[1]) * d[0]).abs() / long };
+            let k = (s + 1..e).max_by(|&a, &b| off(a).total_cmp(&off(b)).then(b.cmp(&a))).unwrap();
+            if off(k) > near {
+                keep.push(k);
+                todo.push((s, k));
+                todo.push((k, e));
+            }
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        // 圓弧簡化後每個轉折都很小；只有兩端都是明顯轉角的才是真的直邊
+        let k = keep.len() - 1;
+        let bend = |i: usize| {
+            let (a, b, c) = (at(keep[(i + k - 1) % k]), at(keep[i % k]), at(keep[(i + 1) % k]));
+            let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+            (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]).abs()
+        };
+        let mut sides: Vec<(usize, f64, Vec<usize>)> = Vec::new();
+        for (i, w) in keep.windows(2).enumerate() {
+            if bend(i) < 0.7 || bend(i + 1) < 0.7 {
+                continue;
+            }
+            let (u, v) = (at(w[0]), at(w[1]));
+            let (dx, dy) = ((v[0] - u[0]).abs(), (v[1] - u[1]).abs());
+            let long = dx.hypot(dy);
+            // 夠長、又在 12 度以內才算本來就想走直的
+            let way = if dx < 0.21 * dy { 0 } else if dy < 0.21 * dx { 1 } else { continue };
+            let bow = (w[0]..=w[1]).map(|i| { let q = at(i); ((q[0] - u[0]) * (v[1] - u[1]) - (q[1] - u[1]) * (v[0] - u[0])).abs() / long.max(1e-300) }).fold(0.0, f64::max);
+            if long < 0.12 * size || bow > 0.035 * long {
+                continue;
+            }
+            // 兩端如果是小圓角，圓角那幾段不要一起拉直
+            let step = |i: usize| { let (p, q) = (at(i), at(i + 1)); ((q[0] - p[0]).abs(), (q[1] - p[1]).abs()) };
+            let along = |i: usize| { let (dx, dy) = step(i); let (off, go) = if way == 0 { (dx, dy) } else { (dy, dx) }; off < 0.07 * go || go > 0.2 * long };
+            let (mut s, mut e, mut left) = (w[0], w[1], [0.1 * long; 2]);
+            while s < e && !along(s) && left[0] > 0.0 {
+                left[0] -= step(s).0.hypot(step(s).1);
+                s += 1;
+            }
+            while e > s && !along(e - 1) && left[1] > 0.0 {
+                left[1] -= step(e - 1).0.hypot(step(e - 1).1);
+                e -= 1;
+            }
+            let on: Vec<usize> = (s..=e).map(|i| l[(a + i) % n] as usize).collect();
+            sides.push((way, long, on));
+        }
+        // 一個點同時在兩條同方向的邊上時，歸比較長的那條
+        sides.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut used = [std::collections::HashSet::new(), std::collections::HashSet::new()];
+        for (way, _, on) in sides {
+            let on: Vec<usize> = on.into_iter().filter(|&v| used[way].insert(v)).collect();
+            if on.len() < 2 {
+                continue;
+            }
+            let c = on.iter().map(|&v| x[v][way]).sum::<f64>() / on.len() as f64;
+            bent = f64::max(bent, on.iter().map(|&v| (x[v][way] - c).abs()).fold(0.0, f64::max));
+            lines.push((way, on));
+        }
+    }
+    if lines.is_empty() || bent < 1e-6 * size {
+        return None;
+    }
+    // 只差一點點的直接對齊就好，不用重新攤
+    align(patch, x.to_vec(), &lines, if bent < 0.002 * size { &[] } else { &[16.0, 256.0, 4096.0] }, limit, until)
+}
+
+/// 側面一圈攤開是扇形的（杯子、鍋子、膠帶），上下差不多寬就拉成長方形，花紋才能沿著圈走。
+/// x 是現在的樣子；不是帶狀、太斜、或拉直後變形超過 limit 都回傳 None。
+pub fn band(patch: &Patch, x: &[V2], limit: f64, until: std::time::Instant) -> Option<(Vec<V2>, Quality)> {
+    if patch.loops.is_empty() {
+        return None;
+    }
+    let long = |l: &[u32]| (0..l.len()).map(|i| { let (a, b) = (x[l[i] as usize], x[l[(i + 1) % l.len()] as usize]); (b[0] - a[0]).hypot(b[1] - a[1]) }).sum::<f64>();
+    let l = patch.loops.iter().max_by(|a, b| long(a).total_cmp(&long(b)))?;
+    let n = l.len();
+    let p = |i: usize| x[l[i % n] as usize];
+    let mut run = vec![0.0];
+    (0..n).for_each(|i| run.push(run[i] + (p(i + 1)[0] - p(i)[0]).hypot(p(i + 1)[1] - p(i)[1])));
+    let around = run[n];
+    // 沿著邊走到 t 的位置
+    let at = |t: f64| {
+        let t = t.rem_euclid(around);
+        let i = run.partition_point(|&r| r <= t).clamp(1, n) - 1;
+        let k = (t - run[i]) / (run[i + 1] - run[i]).max(1e-300);
+        [p(i)[0] + k * (p(i + 1)[0] - p(i)[0]), p(i)[1] + k * (p(i + 1)[1] - p(i)[1])]
+    };
+    let reach = 0.025 * around;
+    let mut turn: Vec<(f64, usize)> = (0..n).map(|i| {
+        let (a, b, c) = (at(run[i] - reach), p(i), at(run[i] + reach));
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        ((u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]), i)
+    }).collect();
+    // 剛好四個直角左右的轉角，其他地方都是平滑的
+    turn.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()).then(a.1.cmp(&b.1)));
+    let mut corner: Vec<usize> = Vec::new();
+    for (a, i) in turn {
+        let near = corner.iter().any(|&j| { let d = (run[i] - run[j]).abs(); d.min(around - d) < 2.0 * reach });
+        if near {
+            continue;
+        }
+        if corner.len() == 4 {
+            if a.abs() > 0.6 {
+                return None;
+            }
+            break;
+        }
+        if !(0.9..2.3).contains(&a) {
+            return None;
+        }
+        corner.push(i);
+    }
+    if corner.len() != 4 {
+        return None;
+    }
+    corner.sort_unstable();
+    let side = |k: usize| { let (a, b) = (run[corner[k]], run[corner[(k + 1) % 4]]); if b > a { b - a } else { b - a + around } };
+    let s = [0, 1, 2, 3].map(side);
+    let even = |a: f64, b: f64| a.min(b) > 0.85 * a.max(b);
+    if !even(s[0], s[2]) || !even(s[1], s[3]) {
+        return None;
+    }
+    // 四邊本來就直的不用動；轉角是圓的也不要硬壓成直角
+    let bow = |k: usize| {
+        let (a, b) = (p(corner[k]), p(corner[(k + 1) % 4]));
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let long = d[0].hypot(d[1]).max(1e-300);
+        (1..16).map(|i| { let q = at(run[corner[k]] + s[k] * i as f64 / 16.0); ((q[0] - a[0]) * d[1] - (q[1] - a[1]) * d[0]).abs() / long }).fold(0.0, f64::max) / long
+    };
+    let sharp = |i: usize| {
+        let (a, b, c) = (p(i + n - 1), p(i), p(i + 1));
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]) > 0.8
+    };
+    if (0..4).all(|k| bow(k) < 0.02) || !corner.iter().all(|&i| sharp(i)) {
+        return None;
+    }
+    let (w, h) = (0.5 * (s[0] + s[2]), 0.5 * (s[1] + s[3]));
+    let own = |k: usize| -> Vec<usize> { let (a, b) = (corner[k], corner[(k + 1) % 4]); (a..=if b > a { b } else { b + n }).map(|i| i % n).collect() };
+    let place = |lp: &[u32], _: &[f64]| {
+        // convex 挑的外圈要和這裡的是同一圈
+        if lp != l.as_slice() {
+            return None;
+        }
+        let mut out = vec![[0.0; 2]; n];
+        for k in 0..4 {
+            for i in own(k) {
+                let d = run[i] - run[corner[k]];
+                let t = ((if d < -1e-12 * around { d + around } else { d.max(0.0) }) / s[k]).clamp(0.0, 1.0);
+                out[i] = [[t * w, 0.0], [w, t * h], [w - t * w, h], [0.0, h - t * h]][k];
+            }
+        }
+        Some(out)
+    };
+    let start = convex(patch, place)?;
+    if patch.tris.iter().any(|t| { let [a, b, c] = t.map(|i| start[i as usize]); (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) <= 0.0 }) {
+        return None;
+    }
+    let lines: Vec<(usize, Vec<usize>)> = (0..4).map(|k| (if k % 2 == 0 { 1 } else { 0 }, own(k).into_iter().map(|i| l[i] as usize).collect())).collect();
+    align(patch, start, &lines, &[256.0, 256.0, 1024.0, 4096.0], limit, until)
+}
+
+/// 讓每一條線上的點對齊（0 同一個 x、1 同一個 y），其他地方盡量不變形。
+fn align(patch: &Patch, x: Vec<V2>, lines: &[(usize, Vec<usize>)], force: &[f64], limit: f64, until: std::time::Instant) -> Option<(Vec<V2>, Quality)> {
+    let tris = rest(patch);
+    let mut sys = System::new(x.len(), &tris);
+    let whole = 2.0 * tris.iter().map(|t| t.area).sum::<f64>();
+    let goal = |x: &[V2]| -> Vec<f64> { lines.iter().map(|(way, on)| on.iter().map(|&v| x[v][*way]).sum::<f64>() / on.len() as f64).collect() };
+    let mut x = x;
+    for &w in force {
+        if std::time::Instant::now() > until {
+            return None;
+        }
+        let c = goal(&x);
+        let cost = |x: &[V2]| whole * energy(&tris, x) + 0.5 * w * lines.iter().zip(&c).map(|((way, on), c)| on.iter().map(|&v| (x[v][*way] - c).powi(2)).sum::<f64>()).sum::<f64>();
+        let e = cost(&x);
+        sys.fill(&tris, &x, Shape::Even, &[]);
+        for ((way, on), c) in lines.iter().zip(&c) {
+            for &v in on {
+                let d = sys.diag[v];
+                sys.val[d][2 * way] += w;
+                sys.rhs[v][*way] += w * c;
+            }
+        }
+        let mut y = x.clone();
+        sys.solve(&mut y, &patch.pos, 1e-3);
+        let dir: Vec<V2> = y.iter().zip(&x).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
+        let mut step = (0.9 * max_step(&tris, &x, &dir)).min(1.0);
+        for _ in 0..12 {
+            let t: Vec<V2> = x.iter().zip(&dir).map(|(a, b)| [a[0] + step * b[0], a[1] + step * b[1]]).collect();
+            if cost(&t) < e {
+                x = t;
+                break;
+            }
+            step *= 0.5;
+        }
+    }
+    // 最後剩一點點誤差，直接放到線上
+    let c = goal(&x);
+    for ((way, on), c) in lines.iter().zip(&c) {
+        on.iter().for_each(|&v| x[v][*way] = *c);
+    }
+    let q = quality(&tris, &x);
+    (q.mean <= limit && q.bad < 0.01 && flips(patch, &x) == 0 && !overlaps(patch, &x)).then_some((x, q))
 }
 
 /// 攤平後如果有地方互相壓到（擠在一起的手指、腳趾），把壓進去的邊推出來，推到不重疊為止。

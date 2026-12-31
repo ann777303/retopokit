@@ -3337,76 +3337,30 @@ fn refine(mut w: Work) -> Option<Work> {
             }
         }
         let corners: Vec<usize> = c.faces.iter().flat_map(|&f| m.corners(f)).collect();
-        let r = upright(m, &w.uv, &c.faces, &corners);
+        let tris: Vec<([V3; 3], [V2; 3])> = c.faces.iter().flat_map(|&f| &m.tris[f as usize]).map(|t| (t.map(|c| m.p[m.v[c as usize] as usize]), t.map(|c| w.uv[c as usize]))).collect();
+        let border: Vec<[V2; 2]> = w.loops_of(&c.faces).iter().flat_map(|l| (0..l.len()).map(|i| [w.uv[l[i] as usize], w.uv[l[(i + 1) % l.len()] as usize]]).collect::<Vec<_>>()).collect();
+        let r = crate::layout::upright(&tris, &border);
         for &c in &corners {
             let u = w.uv[c];
             w.uv[c] = [r[0] * u[0] - r[1] * u[1], r[1] * u[0] + r[0] * u[1]];
         }
+        // 差不多直的邊拉直；多出來的變形要小到看不出來
+        let q = w.charts[a as usize].as_ref().unwrap().q;
+        let slim = c.faces.iter().all(|&f| m.slim[f as usize] || m.keep[f as usize]);
+        if knob("SQUARE", 1.0) > 0.0 && !slim && c.faces.len() < 30_000 {
+            if let Some(b) = w.build(&c.faces) {
+                let mut x = vec![[0.0; 2]; b.patch.pos.len()];
+                b.corners.iter().zip(&b.local).for_each(|(&c, &l)| x[l as usize] = w.uv[c as usize]);
+                let limit = (q.mean + knob("SQUARE", 1.5) * 0.02).max(1.03);
+                let ring = crate::flatten::band(&b.patch, &x, limit + knob("BAND", 0.02), w.end);
+                if let Some((x, q)) = ring.or_else(|| crate::flatten::squared(&b.patch, &x, limit, w.end)) {
+                    let uv: Vec<(u32, V2)> = b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect();
+                    w.put(a, c.faces.clone(), &uv, q);
+                }
+            }
+        }
     }
     Some(w)
-}
-
-/// 讓模型的上方朝上；如果差一點就能貼齊外框，就貼齊外框。
-fn upright(m: &Mesh, uv: &[V2], faces: &[u32], corners: &[usize]) -> V2 {
-    let mut g = [0.0; 2];
-    let mut s = 0.0;
-    for &f in faces {
-        for t in &m.tris[f as usize] {
-            let [a, b, c] = t.map(|c| (uv[c as usize], m.p[m.v[c as usize] as usize][1]));
-            let (p, q) = ([b.0[0] - a.0[0], b.0[1] - a.0[1]], [c.0[0] - a.0[0], c.0[1] - a.0[1]]);
-            let (y1, y2) = (b.1 - a.1, c.1 - a.1);
-            // 面積 × 梯度，分母剛好約掉
-            g[0] += 0.5 * (y1 * q[1] - y2 * p[1]);
-            g[1] += 0.5 * (y2 * p[0] - y1 * q[0]);
-            s += 0.5 * (p[0] * q[1] - p[1] * q[0]).abs();
-        }
-    }
-    let l = g[0].hypot(g[1]);
-    // 把 g 轉到 +v
-    let up = if l > 0.25 * s { std::f64::consts::FRAC_PI_2 - g[1].atan2(g[0]) } else { 0.0 };
-    // 邊界最外圈的最小外框
-    let mut pts: Vec<V2> = corners.iter().map(|&c| uv[c]).collect();
-    pts.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    let turn = |o: V2, a: V2, b: V2| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-    let mut hull: Vec<V2> = Vec::new();
-    for pass in 0..2 {
-        let base = hull.len();
-        let it: Box<dyn Iterator<Item = &V2>> = if pass == 0 { Box::new(pts.iter()) } else { Box::new(pts.iter().rev()) };
-        for &p in it {
-            while hull.len() >= base + 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
-                hull.pop();
-            }
-            hull.push(p);
-        }
-        hull.pop();
-    }
-    let size = |a: f64| {
-        let (c, s) = (a.cos(), a.sin());
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for p in &hull {
-            let q = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
-            for k in 0..2 {
-                lo[k] = lo[k].min(q[k]);
-                hi[k] = hi[k].max(q[k]);
-            }
-        }
-        (hi[0] - lo[0]) * (hi[1] - lo[1])
-    };
-    let mut best = (size(up), up);
-    for i in 0..hull.len() {
-        let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
-        let edge = -(b[1] - a[1]).atan2(b[0] - a[0]);
-        // 選最接近朝上的那個 90 度
-        let quarter = std::f64::consts::FRAC_PI_2;
-        let angle = edge + ((up - edge) / quarter).round() * quarter;
-        let z = size(angle);
-        if z < best.0 * 0.999 {
-            best = (z, angle);
-        }
-    }
-    // 省不到一成的空間就維持朝上
-    let a = if best.0 < 0.92 * size(up) || l <= 0.25 * s { best.1 } else { up };
-    [a.cos(), a.sin()]
 }
 
 /// 簡單的排版：高的先放，一層一層往上疊。Maya 之後會再排得更密。
