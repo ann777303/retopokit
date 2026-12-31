@@ -164,8 +164,49 @@ fn shift(r: &Row, n: usize) -> Row {
 }
 
 fn mark(r: &mut Row, from: usize, to: usize) {
-    for x in from..to.min(WORDS * 64) {
-        r[x / 64] |= 1 << (x % 64);
+    let to = to.min(WORDS * 64);
+    let mut x = from;
+    while x < to {
+        let n = (64 - x % 64).min(to - x);
+        r[x / 64] |= (!0 >> (64 - n)) << (x % 64);
+        x += n;
+    }
+}
+
+/// 一列畫布。第 j 層的第 x 格：從 x 開始往右 2^j 格裡有沒有被佔用。
+/// 有了這個，不管多長的一段，看兩次就知道會不會撞到。
+#[derive(Clone)]
+struct Line {
+    used: bool,
+    wide: [Row; LEVELS],
+}
+const LEVELS: usize = 11;
+
+impl Line {
+    fn new() -> Line {
+        Line { used: false, wide: [[0; WORDS]; LEVELS] }
+    }
+    fn refresh(&mut self) {
+        self.used = true;
+        for j in 1..LEVELS {
+            let half = shift(&self.wide[j - 1], 1 << (j - 1));
+            self.wide[j] = std::array::from_fn(|i| self.wide[j - 1][i] | half[i]);
+        }
+    }
+    /// 把「放在 x 時，這一段會撞到」的 x 記進 bad，只算 lo..hi 這幾個字
+    fn hit(&self, bad: &mut Row, from: usize, long: usize, lo: usize, hi: usize) {
+        let j = (usize::BITS - 1 - long.leading_zeros()) as usize;
+        let j = j.min(LEVELS - 1);
+        let row = &self.wide[j];
+        for n in [from, from + long - (1 << j)] {
+            let (q, b) = (n / 64, n % 64);
+            for i in lo..hi.min(WORDS.saturating_sub(q)) {
+                bad[i] |= row[i + q] >> b;
+                if b > 0 && i + q + 1 < WORDS {
+                    bad[i] |= row[i + q + 1] << (64 - b);
+                }
+            }
+        }
     }
 }
 
@@ -182,40 +223,49 @@ struct Piece {
     owner: i32,
 }
 
-/// 在 from..to 這些高度裡找最好的位置：(代價, x, y)。
-#[allow(clippy::too_many_arguments)]
-fn scan(occ: &[Row], s: &Shape, goals: &[(V2, V2, f64)], sum: f64, top: usize, from: usize, to: usize, cost: &(impl Fn(usize, usize) -> f64 + Sync)) -> Option<(f64, usize, usize)> {
+/// 找最好的位置：(代價, x, y)。floor 是這個高度最少要付的代價，從最便宜的高度開始試，
+/// 剩下的高度都不可能更好時就停。結果和每個高度都試一樣，只是快很多。
+fn scan(occ: &[Line], s: &Shape, want: f64, top: usize, last: usize, floor: impl Fn(usize) -> f64, cost: impl Fn(usize, usize) -> f64) -> Option<(f64, usize, usize)> {
     let limit = WORDS * 64;
+    // 放得下的 x 都在前面這幾格裡
+    let words = (limit - s.w) / 64 + 1;
+    // 先看隔得開的幾列：擠滿的地方很快就知道放不下
+    let mut turn: Vec<usize> = Vec::with_capacity(s.h);
+    let mut step = s.h.next_power_of_two();
+    while step > 0 {
+        turn.extend((0..s.h).step_by(step).filter(|r| step == s.h.next_power_of_two() || r / step % 2 == 1));
+        step /= 2;
+    }
     let blocked = |y: usize| {
         let mut bad = [0u64; WORDS];
-        for (r, runs) in s.runs.iter().enumerate() {
-            if y + r > top {
+        let (mut lo, mut hi) = (0, words);
+        for &r in turn.iter().filter(|&&r| y + r <= top && occ[y + r].used) {
+            for &(from, long) in &s.runs[r] {
+                occ[y + r].hit(&mut bad, from, long, lo, hi);
+            }
+            while lo < hi && bad[lo] == !0 {
+                lo += 1;
+            }
+            while lo < hi && bad[hi - 1] == !0 {
+                hi -= 1;
+            }
+            if lo == hi {
                 break;
-            }
-            let row = &occ[y + r];
-            if row.iter().all(|&w| w == 0) {
-                continue;
-            }
-            for &(from, long) in runs {
-                let mut t = shift(row, from);
-                let mut done = 1;
-                while done < long {
-                    let step = done.min(long - done);
-                    let u = shift(&t, step);
-                    (0..WORDS).for_each(|i| t[i] |= u[i]);
-                    done += step;
-                }
-                (0..WORDS).for_each(|i| bad[i] |= t[i]);
             }
         }
         bad
     };
-    let want = goals.iter().map(|(a, b, w)| w * (b[0] - a[0])).sum::<f64>() / sum;
+    let mut ys: Vec<(f64, usize)> = (0..=last).map(|y| (floor(y), y)).collect();
+    ys.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut rows: Vec<Option<Row>> = vec![None; last + 1];
     let mut best: Option<(f64, usize, usize)> = None;
-    let mut below = if from == 0 { [!0u64; WORDS] } else { blocked(from - 1) };
-    for y in from..to {
+    for (least, y) in ys {
+        if best.map_or(false, |b| least > b.0) {
+            break;
+        }
+        let below = if y == 0 { [!0u64; WORDS] } else { *rows[y - 1].get_or_insert_with(|| blocked(y - 1)) };
         // 這一列高度上，哪些 x 會撞到
-        let bad = blocked(y);
+        let bad = *rows[y].get_or_insert_with(|| blocked(y));
         // 每一段可以放的地方：試兩端；下面剛好有東西擋著的，也試最靠近目標的位置
         let mut x = 0;
         while x + s.w <= limit {
@@ -242,25 +292,23 @@ fn scan(occ: &[Row], s: &Shape, goals: &[(V2, V2, f64)], sum: f64, top: usize, f
             let held = y == 0 || below[t / 64] >> (t % 64) & 1 == 1;
             for c in [a, b, if held { t } else { a }] {
                 let z = cost(c, y);
-                if best.map_or(true, |q| z < q.0) {
+                if best.map_or(true, |q| z < q.0 || z == q.0 && y < q.2) {
                     best = Some((z, c, y));
                 }
             }
             x = x.max(b + 1);
         }
-        below = bad;
     }
     best
 }
 
 /// 放一輪。k 是一單位幾格。回傳每一片左下角在哪一格，和用到多大。
 fn place(ps: &[Piece], order: &[usize], k: f64, gap: usize, pull: f64) -> Option<(Vec<[usize; 2]>, usize)> {
-    let mut occ: Vec<Row> = vec![[0; WORDS]; WORDS * 64 + 2 * gap + 2];
+    let mut occ = vec![Line::new(); WORDS * 64 + 2 * gap + 2];
     let mut at: Vec<Option<[usize; 2]>> = vec![None; ps.len()];
     let (mut ext, mut top) = (0usize, 0usize);
     // 每個零件、每個物件目前放在哪
     let mut mid: HashMap<(i32, usize), (V2, f64)> = HashMap::new();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     for &i in order {
         let p = &ps[i];
         let s = raster(&p.tris, p.lo, p.hi, k, gap);
@@ -289,15 +337,14 @@ fn place(ps: &[Piece], order: &[usize], k: f64, gap: usize, pull: f64) -> Option
             4.0 * reach.saturating_sub(ext) as f64 + 0.15 * reach as f64 + pull * weak * far
         };
         let last = (top + gap + 1).min(limit - s.h);
-        let find = |from: usize, to: usize| scan(&occ, &s, &goals, sum, top + gap, from, to, &cost);
-        // 大片的才值得分給幾條執行緒
-        let work = s.runs.iter().map(|r| r.len()).sum::<usize>() * (last + 1);
-        let best = if threads > 1 && work > 40_000 {
-            let size = (last + 1).div_ceil(threads);
-            crate::unwrap::share(threads, threads, |t| find(t * size, ((t + 1) * size).min(last + 1))).into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)))
-        } else {
-            find(0, last + 1)
+        // 只看高度的話最少要付多少：左右剛好對準、寬度也不會再撐大
+        let floor = |y: usize| {
+            let far: f64 = goals.iter().map(|(a, b, w)| w * (y as f64 + a[1] - b[1]).abs()).sum::<f64>() / sum;
+            let reach = s.w.max(y + s.h);
+            4.0 * reach.saturating_sub(ext) as f64 + 0.15 * reach as f64 + pull * weak * far - 1e-9
         };
+        let want = goals.iter().map(|(a, b, w)| w * (b[0] - a[0])).sum::<f64>() / sum;
+        let best = scan(&occ, &s, want, top + gap, last, floor, cost);
         let (_, x, y) = best?;
         at[i] = Some([x, y]);
         ext = ext.max(x + s.w).max(y + s.h);
@@ -306,10 +353,11 @@ fn place(ps: &[Piece], order: &[usize], k: f64, gap: usize, pull: f64) -> Option
         for (r, runs) in s.runs.iter().enumerate() {
             for q in (y + r).saturating_sub(gap)..=(y + r + gap).min(occ.len() - 1) {
                 for &(from, long) in runs {
-                    mark(&mut occ[q], (x + from).saturating_sub(gap), x + from + long + gap);
+                    mark(&mut occ[q].wide[0], (x + from).saturating_sub(gap), x + from + long + gap);
                 }
             }
         }
+        (y.saturating_sub(gap)..=(y + s.h - 1 + gap).min(occ.len() - 1)).for_each(|q| occ[q].refresh());
         let c = [x as f64 + 0.5 * s.w as f64, y as f64 + 0.5 * s.h as f64];
         for key in [(p.owner, p.part), (p.owner, usize::MAX)] {
             let m = mid.entry(key).or_insert(([0.0; 2], 0.0));

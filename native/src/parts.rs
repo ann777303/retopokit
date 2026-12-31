@@ -254,30 +254,35 @@ impl<'a> Area<'a> {
     fn tighten(&self, value: &[f64], ring: &[f64], k: usize, step: f64) -> Option<Vec<bool>> {
         let (at, wide) = (k as f64 * step, 0.9 * ring[k] / PI);
         let nf = self.faces.len();
-        let (src, dst) = (nf, nf + 1);
-        let mut flow = Flow::new(nf + 2);
         let first = (0..nf).min_by(|&a, &b| value[a].total_cmp(&value[b]))?;
-        let mut last = false;
-        for i in 0..nf {
+        // 只有等距線附近的一圈要算，兩邊各自縮成一個點，面很多時快很多
+        let (src, dst) = (0, 1);
+        let mut many = 2;
+        let node: Vec<usize> = (0..nf).map(|i| {
             if value[i] <= at - wide || i == first {
-                flow.link(src, i, f64::INFINITY, 0.0);
+                src
             } else if !(value[i] < at + wide) {
-                flow.link(i, dst, f64::INFINITY, 0.0);
-                last = true;
+                dst
+            } else {
+                many += 1;
+                many - 1
             }
-        }
-        if !last {
+        }).collect();
+        if !node.contains(&dst) {
             return None;
         }
+        let mut flow = Flow::new(many);
         let local = |i: usize| ring[((value[i] / step) as usize).min(ring.len() - 1)];
         for &(i, j, _, w) in &self.pairs {
+            if node[i].max(node[j]) < 2 {
+                continue;
+            }
             // 除以那裡的圈長：一路變細的手臂，才不會每次都滑到最細的地方切
             let c = w * 2.0 * ring[k] / (local(i) + local(j)).max(1e-9);
-            flow.link(i, j, c, c);
+            flow.link(node[i], node[j], c, c);
         }
-        let mut side = flow.cut(src, dst);
-        side.truncate(nf);
-        Some(side)
+        let side = flow.cut(src, dst);
+        Some(node.into_iter().map(|n| side[n]).collect())
     }
 
     fn judge(&self, inside: Vec<bool>, gain: f64) -> Option<Cut> {

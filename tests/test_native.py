@@ -651,6 +651,93 @@ class NativeTest(unittest.TestCase):
         self.assertTrue(all(0 <= x <= 1 for rows in polys for r in rows for p in r for x in p))
         self.assertLess(rk.uv_shared(polys, 512), 0.001)
 
+    def test_unwrap_joins_small_strips(self):
+        """滾花的一條條小面、整個物件裡的小柱子：接成一片，不要每一面都切開。"""
+        def cut(pts, faces, **k):
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12, **k)
+            self.assertClean(faces, uv)
+            self.assertLess(max(s for s, _ in self.stretches(pts, faces, uv)), 1.05)
+            return n, chart
+        # 齒輪：40 齒、160 個側面
+        teeth, pts, faces = 40, [], []
+        for z in (0.0, 0.5):
+            for i in range(teeth):
+                for a, r in ((0.0, 0.9), (0.12, 1.0), (0.5, 1.0), (0.62, 0.9)):
+                    t = 2 * math.pi * (i + a) / teeth
+                    pts.append((r * math.cos(t), z, -r * math.sin(t)))
+        n = 4 * teeth
+        faces = [[i, (i + 1) % n, n + (i + 1) % n, n + i] for i in range(n)]
+        pts += [(0.0, 0.0, 0.0), (0.0, 0.5, 0.0)]
+        faces += [[2 * n, (i + 1) % n, i] for i in range(n)] + [[2 * n + 1, n + i, n + (i + 1) % n] for i in range(n)]
+        k, chart = cut(pts, faces)
+        self.assertLess(k, 30)
+        # 桌子：大桌面加四支方腳，每支腳的四個側面包成一片
+        def box(c, h, at):
+            v = [(c[0] + h[0] * x, c[1] + h[1] * y, c[2] + h[2] * z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+            return v, [[at + i for i in f] for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+        pts, faces = box((0, 1.05, 0), (1.5, 0.05, 1.0), 0)
+        for x in (-1.4, 1.4):
+            for z in (-0.9, 0.9):
+                v, f = box((x, 0.5, z), (0.04, 0.5, 0.04), len(pts))
+                pts, faces = pts + v, faces + f
+        k, chart = cut(pts, faces)
+        for leg in range(4):
+            f = 6 + 6 * leg
+            self.assertEqual(len(set(chart[f + i] for i in (0, 1, 4, 5))), 1)
+        self.assertGreaterEqual(len(set(chart[:6])), 3)  # 桌面是大的，照硬邊分
+
+    def test_unwrap_balls_in_two_halves(self):
+        """球切成前後兩半，不要從極點切成一瓣一瓣；眼球的正面整個圓在一起，沒有從旁邊切進去。"""
+        def ball(n, m, forward=False, at=0.0):
+            lathe = [(math.sin(math.pi * j / m), -math.cos(math.pi * j / m)) for j in range(1, m)]
+            pts, faces = turned([(0.0, -1.0)] + lathe + [(0.0, 1.0)], n)
+            return [((x, -z, y) if forward else (x, y, z)) for x, y, z in pts] if not at else [(x + at, y, z) for x, y, z in pts], faces
+        for n, m in ((16, 12), (20, 20), (24, 16), (32, 24)):
+            pts, faces = ball(n, m)
+            uv, chart, k, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+            self.assertClean(faces, uv)
+            self.assertEqual(k, 2, (n, m))
+            self.assertLess(mean, 1.14)
+        pts, faces = ball(20, 20, True)
+        uv, chart, k, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertEqual(k, 2)
+        front = [f for f in range(len(faces)) if min(pts[i][2] for i in faces[f]) > -1e-6]
+        self.assertEqual(len(set(chart[f] for f in front)), 1)
+        # 正面同一個頂點只有一個 UV，就是中間沒有切口
+        seen, i = {}, 0
+        for f, l in enumerate(faces):
+            for v in l:
+                if f in front:
+                    u = seen.setdefault(v, uv[i])
+                    self.assertLess(abs(u[0] - uv[i][0]) + abs(u[1] - uv[i][1]), 1e-6)
+                i += 1
+
+    def test_unwrap_reversed_faces(self):
+        """法線整個反過來的模型，UV 照原本的法線看也要是正的。"""
+        pts, faces = beveled_box()
+        faces = [f[::-1] for f in faces]
+        # 中間有幾個面和鄰居相反
+        faces = [f[::-1] if k % 11 == 0 else f for k, f in enumerate(faces)]
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        side, i = {}, 0
+        for f, c in zip(faces, chart):
+            q = uv[i:i + len(f)]
+            i += len(f)
+            a = sum(q[j][0] * q[(j + 1) % len(f)][1] - q[(j + 1) % len(f)][0] * q[j][1] for j in range(len(f)))
+            side[c] = side.get(c, 0.0) + a
+        self.assertGreater(min(side.values()), 0.0)
+
+    def test_layout_is_quick(self):
+        """小物件的排版不能比拆還久。"""
+        pts, faces = beveled_box()
+        counts, ids = [len(f) for f in faces], [i for f in faces for i in f]
+        uv = CORE.unwrap(pts, counts, ids, 1.12)[0]
+        t = time.time()
+        for _ in range(5):
+            CORE.layout(pts, counts, ids, uv, gap=0.004)
+        self.assertLess(time.time() - t, 5.0)
+
     def test_unwrap_big_meshes_in_time(self):
         # 一大片平的面以前要算好幾分鐘
         def wave(a, b):
