@@ -3,22 +3,22 @@
   "notes": "一鍵拆 UV 更好畫了：切的時候會看最糟的那一小塊拉多少，長條、倒角的細面不再被放大；直邊會拉直。排版改成每片朝上、模型上相連的部位排在旁邊（可以取消勾選「好畫優先」改回 Maya 的省空間排法）。另外多學了 500 個美術師拆好的模型（需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
     "core": 8,
-    "source": "103113ac063fb40a2de6388999e3ebd2051c3192b250a8a8c686b787b17163d4",
+    "source": "f244a666e36edb69286a877f505d72a2f2abcbb73d9ca4bbc4a800021789b345",
     "files": {
       "linux64": {
         "path": "native/bin/retopokit_core_v8_linux64.so",
-        "sha256": "fce1b87c01698ecb99d84195197a84421d3a9a267ee2392686a8e7d617d07852",
-        "size": 5763968
+        "sha256": "5eddddb8bb44d6f12a2758564e462e2bb84a2f9ec53b6ee0384d3379fd68045a",
+        "size": 5928464
       },
       "macos": {
         "path": "native/bin/retopokit_core_v8_macos.dylib",
-        "sha256": "73ed4d5adeec3d6953194ab701515f3f6c9a795fed72ef4fb255b87027927092",
-        "size": 11113216
+        "sha256": "839e1616d040cb08ae759917a3c2d00a79c64ffadaeee724c93d8a676473cebc",
+        "size": 11375776
       },
       "win64": {
         "path": "native/bin/retopokit_core_v8_win64.dll",
-        "sha256": "08e6df0f9529fe42e4ae6083b61bb7226ce2368f49ef1530ca0c430594283f36",
-        "size": 6072832
+        "sha256": "6bcd87d17442e1d6cd1c2e13ba539c2ecdf31fda9738b574705d46fd86eca6d5",
+        "size": 6269952
       }
     }
   }
