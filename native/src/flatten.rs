@@ -18,8 +18,10 @@ pub struct Patch {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Quality {
-    /// 平均拉伸，1 是完全沒變形
+    /// 用來決定切不切的拉伸：平均，或是最糟的那一小塊換算過來的，取比較嚴重的
     pub mean: f64,
+    /// 真正的平均拉伸，1 是完全沒變形
+    pub flat: f64,
     /// 拉伸超過 1.5 倍的面積比例
     pub bad: f64,
 }
@@ -45,8 +47,8 @@ fn rest(patch: &Patch) -> Vec<Tri> {
             let l = len(ab).max(tiny);
             let x = if len(ab) > tiny { dot(ab, ac) / l } else { 0.0 };
             let longest = l.max(len(ac)).max(len(sub(c, b)));
-            let y = (dot(ac, ac) - x * x).max(0.0).sqrt().max(longest * 2e-3);
-            let (l, x) = (l.max(longest * 2e-3), x);
+            let y = (dot(ac, ac) - x * x).max(0.0).sqrt().max(longest * 1e-5);
+            let (l, x) = (l.max(longest * 1e-5), x);
             let d = l * y;
             // 頂點在 (0,0)、(l,0)、(x,y)
             let g = [[-y / d, (x - l) / d], [y / d, -x / d], [0.0, l / d]];
@@ -105,6 +107,8 @@ fn energy(tris: &[Tri], x: &[V2]) -> f64 {
 
 fn quality(tris: &[Tri], x: &[V2]) -> Quality {
     let (mut m, mut bad, mut w) = (0.0, 0.0, 0.0);
+    // 依拉伸大小分格累積面積，不用排序就找得到最糟的那 5%
+    let mut bins = [(0.0, 0.0); 96];
     for t in tris {
         let (_, s1, s2) = polar(&jac(t, x));
         let s = if s2 > 0.0 { s1.max(1.0 / s2).min(20.0) } else { 20.0 };
@@ -113,8 +117,32 @@ fn quality(tris: &[Tri], x: &[V2]) -> Quality {
         if s > 1.5 {
             bad += t.area;
         }
+        let b = &mut bins[((s.max(1.0) - 1.0).sqrt() * 21.0) as usize];
+        b.0 += t.area;
+        b.1 += t.area * s;
     }
-    Quality { mean: m / w, bad: bad / w }
+    let (mut left, mut top) = (0.05 * w, 0.0);
+    for b in bins.iter().rev().filter(|b| b.0 > 0.0) {
+        let k = (left / b.0).min(1.0);
+        top += k * b.1;
+        left -= k * b.0;
+        if left <= 0.0 {
+            break;
+        }
+    }
+    let (flat, peak) = (m / w, top / (0.05 * w));
+    Quality { mean: flat.max(1.0 + (peak - 1.0) * local()), flat, bad: bad / w }
+}
+
+/// 變形平均散開的時候，最糟的 5% 大約是平均的三倍多；超過就是集中在一小塊，要當成比較嚴重。
+fn local() -> f64 {
+    #[cfg(feature = "study")]
+    {
+        static ONE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        return *ONE.get_or_init(|| crate::unwrap::knob("LOCAL", 0.4));
+    }
+    #[cfg(not(feature = "study"))]
+    0.4
 }
 
 /// 2×2 區塊的稀疏矩陣，結構固定、每輪重填。

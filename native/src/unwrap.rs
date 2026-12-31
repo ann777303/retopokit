@@ -354,7 +354,7 @@ impl<'a> Work<'a> {
         let slim = faces.iter().all(|&f| self.m.slim[f as usize]);
         let empty = if slim { 0.0 } else { slots.iter().map(|&x| self.empty(x)).sum::<f64>() / area };
         let each = if slim { 0.6 } else { 0.12 };
-        Some(seam + knob("EMPTY", 0.15) * empty.min(10.0) + each * slots.len() as f64 + 4.0 * (mean / area - 1.0))
+        Some(seam + knob("EMPTY", 0.15) * empty.min(10.0) + each * slots.len() as f64 + knob("BEND", 4.0) * (mean / area - 1.0))
     }
 
     /// 有把手（像馬克杯的耳朵、整圈相通的管子）的形狀攤不平，要先沿著把手切開。
@@ -487,6 +487,7 @@ impl<'a> Work<'a> {
     fn apart(&mut self, faces: &[u32], effort: &Effort) -> Option<(Vec<(u32, V2)>, Quality)> {
         let b = self.build(faces)?;
         let (x, q) = flatten_apart(&b.patch, effort)?;
+        let q = self.lenient(faces, q);
         Some((b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect(), q))
     }
 
@@ -673,7 +674,7 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 let seam = path.iter().map(|&c| m.seen[c as usize]).sum::<f64>() / area.sqrt();
-                let score = r.as_ref().map_or(50.0, |r| 4.0 * (r.1.mean - 1.0)) + seam;
+                let score = r.as_ref().map_or(50.0, |r| knob("BEND", 4.0) * (r.1.mean - 1.0)) + seam;
                 if pick.as_ref().map_or(true, |p| score < p.0) {
                     pick = Some((score, path, r));
                 }
@@ -897,8 +898,14 @@ impl<'a> Work<'a> {
             s.iter().zip(&w).map(|(u, w)| [u[0] / w, u[1] / w]).collect::<Vec<V2>>()
         });
         let (x, q) = flatten(&b.patch, init, effort)?;
+        let q = self.lenient(faces, q);
         debug_assert_eq!(flips(&b.patch, &x), 0);
         Some((b.corners.iter().zip(&b.local).map(|(&c, &l)| (c, x[l as usize])).collect(), q))
+    }
+
+    /// 手和腳寧可指尖小一點，也要整片攤開，所以只看平均。
+    fn lenient(&self, faces: &[u32], q: Quality) -> Quality {
+        if faces.iter().all(|&f| self.m.keep[f as usize]) { Quality { mean: q.flat, ..q } } else { q }
     }
 
     /// 界線換位置之後重新攤平：大部分的點都還在原來的地方，換邊的先轉過來對齊，再從那裡開始。
@@ -1003,7 +1010,7 @@ impl<'a> Work<'a> {
             other if faces.len() == 1 => {
                 // 單一個面都攤不平，只會是形狀壞掉的面：直接投影
                 let uv: Vec<(u32, V2)> = m.corners(faces[0]).map(|c| (c as u32, project(c as u32))).collect();
-                let q = other.map(|o| o.1).unwrap_or(Quality { mean: 1.0, bad: 0.0 });
+                let q = other.map(|o| o.1).unwrap_or(Quality { mean: 1.0, flat: 1.0, bad: 0.0 });
                 let slot = self.charts.len() as u32;
                 self.charts.push(None);
                 self.put(slot, faces, &uv, q);
@@ -2635,7 +2642,7 @@ fn unwrap_clean(points: &[V3], counts: &[i32], ids: &[i32], o: &Options) -> Opti
                     d
                 }).collect();
                 boxes.push((own, lo, [hi[0] - lo[0], hi[1] - lo[1]]));
-                mean += c.q.mean * c.area;
+                mean += c.q.flat * c.area;
                 total += c.area;
             }
         }
@@ -2868,7 +2875,7 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> Vec<u32> {
         let limit = match kind {
             Kind::Whole => f64::INFINITY,
             // 滑桿往「少切」拉，就要更像切線才切；生物已經依部位分開，其他地方少切一點
-            _ => (if body { knob("BC", 0.0) } else { knob("BP", -0.7) }) + knob("SL", 1.0) * ((o.stretch - 1.0) / 0.12).clamp(0.1, 10.0).ln(),
+            _ => (if body { knob("BC", 0.3) } else { knob("BP", -0.5) }) + knob("SL", 1.0) * ((o.stretch - 1.0) / 0.12).clamp(0.1, 10.0).ln(),
         };
         let home = crate::seams::regions(m, &g, &edges, &score, limit, knob("LAM", 0.03), !body || knob("BB", 0.0) > 0.0);
         let mut names: HashMap<u32, u32> = HashMap::new();
@@ -3151,7 +3158,7 @@ fn two_sides(m: &Mesh, faces: &[u32]) -> Option<[Vec<u32>; 2]> {
 /// 0..面數 是每一個面，後面的號碼是接出來的；最後一個就是整塊。
 fn tree(m: &Mesh, faces: &[u32]) -> Vec<(u32, u32)> {
     let n = faces.len();
-    let limit = knob("BP", -0.7);
+    let limit = knob("BP", -0.5);
     let index: HashMap<u32, u32> = faces.iter().enumerate().map(|(i, &f)| (f, i as u32)).collect();
     let mut near: Vec<BTreeMap<u32, f64>> = vec![Default::default(); n];
     for (i, &f) in faces.iter().enumerate() {
