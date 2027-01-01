@@ -764,6 +764,23 @@ class NativeTest(unittest.TestCase):
         side = [c for c, f in zip(chart, faces) if min(pts[i][1] for i in f) >= 0.2 and max(pts[i][1] for i in f) <= 3.0]
         self.assertEqual(len(set(side)), 1)
 
+    def test_unwrap_grooves_and_small_boxes(self):
+        """握把上一圈圈的溝連成一張；很多小方塊的物件，每個方塊攤成一片。"""
+        lathe = [(0.0, 0.0), (1.0, 0.0)] + [p for k in range(12) for p in ((1.0, 0.2 + 0.4 * k), (0.88, 0.4 + 0.4 * k))] + [(1.0, 5.0), (0.0, 5.0)]
+        pts, faces = turned(lathe, 24)
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertLessEqual(n, 6)
+        pts, faces = [], []
+        for k in range(10):
+            at = len(pts)
+            pts += [(1.5 * k + x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+            faces += [[at + i for i in f] for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertEqual(n, 10)
+        self.assertLess(mean, 1.0001)
+
     def test_unwrap_attaches_thin_strips(self):
         """倒角、薄邊貼在旁邊的大片上，不會自己變成一條一條。"""
         pts, faces = beveled_box(0.02)

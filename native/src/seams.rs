@@ -481,7 +481,10 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool, quick: bool)
     };
     let mut asked = edges.len();
     if quick && faces.len() > crate::unwrap::knob("QF", 20000.0) as usize {
-        let (mut own, rest): (Vec<(usize, u32)>, Vec<(usize, u32)>) = edges.iter().copied().enumerate().partition(|&(i, c)| i % 2 == 0 || bend[c as usize] > 5.0);
+        let (mut own, rest): (Vec<(usize, u32)>, Vec<(usize, u32)>) = edges.iter().copied().enumerate().partition(|&(i, c)| {
+            // 旁邊有折邊的都要算，不然補出來的會把折邊的判斷帶到平順的地方
+            i % 2 == 0 || [c, m.twin[c as usize]].iter().any(|&c| m.corners(m.face[c as usize]).any(|k| m.twin[k] == NONE || bend[k] > 5.0))
+        });
         asked = own.len();
         own.extend(rest);
         edges = own.into_iter().map(|x| x.1).collect();

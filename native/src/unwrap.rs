@@ -3215,6 +3215,7 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> (Vec<u32>, Ve
                 out[f as usize] = next - back as u32;
                 // 眼睛的正面要畫虹膜，整個圓攤成一片，寧可邊緣拉一點也不要從旁邊切進去
                 m.disc[f as usize] = eye && !back;
+                m.half[f as usize] = b.rough && !m.disc[f as usize];
                 for c in m.corners(f) {
                     m.cost[c] = m.elen[c];
                     m.seen[c] = m.elen[c];
@@ -3294,6 +3295,7 @@ fn grouping(m: &mut Mesh, mirror: Option<&Mirror>, o: &Options) -> (Vec<u32>, Ve
             let plain = !body || g.iter().all(|&f| roles[f as usize] == crate::parts::Role::Other);
             if plain {
                 rejoin(m, &g, &mut out, body);
+                bellows(m, &g, &mut out);
                 if !body {
                     fans(m, &g, &mut out);
                     rings(m, &g, &mut out, &mut next);
@@ -3450,6 +3452,95 @@ fn halves(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) -> Vec<u32> 
     whole
 }
 
+/// 筒子上一圈一圈的溝（彈簧、握把、瓶蓋的紋路）：每一圈都切開會變成幾十個細環。
+/// 繞著同一根軸、粗細差不多的細環連成一條，攤開就是一張長方形。
+fn bellows(m: &Mesh, faces: &[u32], out: &mut [u32]) {
+    struct Ring {
+        axis: usize,
+        mid: V2,
+        /// 離軸最近、最遠
+        near: f64,
+        far: f64,
+    }
+    let mut of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    faces.iter().for_each(|&f| of.entry(out[f as usize]).or_default().push(f));
+    if of.len() < 4 {
+        return;
+    }
+    let mut rings: BTreeMap<u32, Ring> = BTreeMap::new();
+    for (&id, l) in &of {
+        if l.len() < 8 {
+            continue;
+        }
+        let own: HashSet<u32> = l.iter().copied().collect();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        l.iter().flat_map(|&f| m.corners(f)).for_each(|c| (0..3).for_each(|i| { let x = m.p[m.v[c] as usize][i]; lo[i] = lo[i].min(x); hi[i] = hi[i].max(x); }));
+        let size = [0, 1, 2].map(|k| hi[k] - lo[k]);
+        for axis in 0..3 {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            if size[u].min(size[v]) < 0.96 * size[u].max(size[v]) || size[axis] > 0.9 * size[u] {
+                continue;
+            }
+            let mid = [0.5 * (lo[u] + hi[u]), 0.5 * (lo[v] + hi[v])];
+            let r = l.iter().flat_map(|&f| m.corners(f)).map(|c| { let p = m.p[m.v[c] as usize]; (p[u] - mid[0]).hypot(p[v] - mid[1]) }).fold((f64::INFINITY, 0.0f64), |a, r| (a.0.min(r), a.1.max(r)));
+            if r.0 < 0.75 * r.1 || loops_around(m, l, &own) != 2 {
+                continue;
+            }
+            rings.insert(id, Ring { axis, mid, near: r.0, far: r.1 });
+            break;
+        }
+    }
+    let mut up: BTreeMap<u32, u32> = rings.keys().map(|&k| (k, k)).collect();
+    fn top(up: &BTreeMap<u32, u32>, mut k: u32) -> u32 {
+        while up[&k] != k {
+            k = up[&k];
+        }
+        k
+    }
+    // 整圈都貼在一起的才接
+    let mut share: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+    for &f in faces {
+        for c in m.corners(f).filter(|&c| m.twin[c] != NONE) {
+            let (a, b) = (out[f as usize], out[m.face[m.twin[c] as usize] as usize]);
+            if a < b && rings.contains_key(&a) && rings.contains_key(&b) {
+                *share.entry((a, b)).or_default() += m.elen[c];
+            }
+        }
+    }
+    let pairs: Vec<(u32, u32)> = share.iter().filter(|x| {
+        let (a, b) = (&rings[&x.0 .0], &rings[&x.0 .1]);
+        let off = (a.mid[0] - b.mid[0]).hypot(a.mid[1] - b.mid[1]);
+        a.axis == b.axis && off < 0.05 * a.far && *x.1 > 0.9 * 2.0 * std::f64::consts::PI * a.near.max(b.near)
+    }).map(|x| *x.0).collect();
+    // 接起來之後最粗和最細不能差太多，不然攤成一條會拉
+    let mut count: BTreeMap<u32, usize> = rings.keys().map(|&k| (k, 1)).collect();
+    for (a, b) in pairs {
+        let (a, b) = (top(&up, a), top(&up, b));
+        if a == b {
+            continue;
+        }
+        let (near, far) = (rings[&a].near.min(rings[&b].near), rings[&a].far.max(rings[&b].far));
+        if near < knob("BEL", 0.8) * far {
+            continue;
+        }
+        up.insert(b, a);
+        let n = count[&b];
+        *count.get_mut(&a).unwrap() += n;
+        let r = rings.get_mut(&a).unwrap();
+        (r.near, r.far) = (near, far);
+    }
+    // 兩三圈的本來就好畫，不動
+    for &f in faces {
+        let id = out[f as usize];
+        if up.contains_key(&id) {
+            let to = top(&up, id);
+            if count[&to] >= knob("BELN", 4.0) as usize {
+                out[f as usize] = to;
+            }
+        }
+    }
+}
+
 /// 瓶子、罐子的底和瓶身之間是圓角，沒有硬邊，看起來像一整片：底切成一個圓，瓶身攤成長方形，肩膀、瓶頸各一圈。
 fn rings(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
     let mut of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -3525,8 +3616,7 @@ fn rings(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
         loop {
             let Some(s) = (0..list.len()).filter(|&i| list[i].1 > 0.0 && (list[i].1 < 0.02 * area || list[i].0.abs() < 2 && list[i].1 < thin)).min_by(|&x, &y| list[x].1.total_cmp(&list[y].1)) else { break };
             let mut near: BTreeMap<usize, f64> = BTreeMap::new();
-            for (i, &f) in l.iter().enumerate().filter(|x| ring[x.0] == s) {
-                let _ = i;
+            for (_, &f) in l.iter().enumerate().filter(|x| ring[x.0] == s) {
                 for c in m.corners(f).filter(|&c| m.twin[c] != NONE) {
                     if let Some(&j) = index.get(&m.face[m.twin[c] as usize]) {
                         if ring[j] != s {
@@ -3542,6 +3632,10 @@ fn rings(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
             ring.iter_mut().filter(|r| **r == s).for_each(|r| *r = to);
             list[to].1 += list[s].1;
             list[s].1 = 0.0;
+        }
+        // 一圈一圈的溝不是瓶子，整條攤成一張
+        if list.iter().filter(|x| x.1 > 0.0).count() > 6 {
+            continue;
         }
         let keep = ring[0];
         let mut name: BTreeMap<usize, u32> = BTreeMap::new();
@@ -3619,6 +3713,8 @@ struct Ball {
     back: Vec<bool>,
     /// 極點朝前，多半是眼球
     eye: bool,
+    /// 表面有縫線、小凹凸
+    rough: bool,
 }
 
 /// 是不是一顆封閉的球（可以稍微壓扁）。
@@ -3644,7 +3740,10 @@ fn ball(m: &Mesh, faces: &[u32]) -> Option<Ball> {
     };
     // 每個面都要朝外，裡外兩層疊在一起的不算
     let way: f64 = faces.iter().map(|&f| m.area[f as usize] * dot(m.normal[f as usize], sub(center(f), mid))).sum::<f64>().signum();
-    if faces.iter().any(|&f| way * dot(m.normal[f as usize], sub(center(f), mid)) < 0.5 * small) {
+    // 棒球的縫線、表面的小凹凸不算，佔的面積要很小
+    let odd: f64 = faces.iter().filter(|&&f| way * dot(m.normal[f as usize], sub(center(f), mid)) < 0.5 * small).map(|&f| m.area[f as usize]).sum();
+    let all: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
+    if odd > knob("BODD", 0.06) * all {
         return None;
     }
     // 沿著哪個方向切最直；差不多的話分前後，正面才會是完整的一片
@@ -3663,7 +3762,7 @@ fn ball(m: &Mesh, faces: &[u32]) -> Option<Ball> {
     let mut many: HashMap<u32, usize> = HashMap::default();
     faces.iter().flat_map(|&f| m.corners(f)).for_each(|c| *many.entry(m.v[c]).or_default() += 1);
     let eye = many.iter().any(|(&v, &n)| n >= 8 && { let d = sub(m.p[v as usize], mid); d[2] > 0.94 * len(d) });
-    best.map(|b| Ball { first: faces[0], mid, size: large, back: b.1, eye })
+    best.map(|b| Ball { first: faces[0], mid, size: large, back: b.1, eye, rough: odd > 0.005 * all })
 }
 
 /// 有兩種地方看起來像切線，切了反而不好用，接回來：

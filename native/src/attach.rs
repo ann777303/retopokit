@@ -465,8 +465,9 @@ impl<'a> Attach<'a> {
         let much = a.area > knob("ATB", 0.35) * b.area;
         // 很細的長條：倒角、板子的厚度、洞的邊
         let slim = thin < knob("ATW", 0.035) || 4.0 * a.area / (a.round * a.round) < knob("ATR", 0.08);
-        let whole = a.area / self.total;
-        let limit = if much && whole >= knob("ATS", 0.01) {
+        // 整個物件裡的小零件（鍵帽、小盒子）：看零件有多大，不是看這一面有多大
+        let little = a.area < knob("ATS", 0.01) * self.total || self.size[&z] < knob("ATC", 0.15) * self.total;
+        let limit = if much && !little {
             return None;
         } else if !much && part < 0.3 * knob("AT0", 0.0005) && share > 0.15 {
             knob("ALT", 1.5)
@@ -478,7 +479,7 @@ impl<'a> Attach<'a> {
             return None;
         } else if !much && slim && share > 0.35 {
             knob("AL2", 1.06)
-        } else if whole < knob("ATS", 0.01) && share > 0.2 {
+        } else if little && share > knob("ATH", 0.12) {
             // 整個模型裡的小零件：完全不會扭的才接，例如小盒子的各面
             knob("AL3", 1.03)
         } else {
@@ -673,14 +674,6 @@ impl<'a> Attach<'a> {
         }
         let left: Vec<usize> = (first..self.pieces.len()).filter(|&i| self.pieces[i].is_some()).collect();
         let area: f64 = left.iter().map(|&i| self.pieces[i].as_ref().unwrap().area).sum();
-        #[cfg(feature = "study")]
-        if knob("WEBLOG", 0.0) > 0.0 {
-            eprintln!("網 面 {} 佔 {:.3}% 拆 {} 條 剩 {} 條 剩面積 {:.0}%", p.faces.len(), 100.0 * p.area / self.size[&z], self.pieces.len() - first, left.len(), 100.0 * area / p.area);
-            for &i in &left {
-                let q = self.pieces[i].as_ref().unwrap();
-                eprintln!("   面 {} 佔 {:.4}% 長寬 {:.3} 像切線 {:.1}", q.faces.len(), 100.0 * q.area / self.size[&z], 4.0 * q.area / (q.round * q.round), q.rim.iter().map(|&c| self.m.like[c as usize] * self.m.elen[c as usize]).sum::<f64>() / q.round);
-            }
-        }
         let ok = left.len() <= 1 || left.len() <= 5 && area < 0.4 * p.area;
         if !ok {
             self.undo(mark);
@@ -695,20 +688,6 @@ impl<'a> Attach<'a> {
     fn join(&mut self, faces: Vec<u32>, fit: Fit, b: u32, chain: &[u32]) {
         fit.uv.iter().for_each(|&(c, u)| self.uv[c as usize] = u);
         faces.iter().for_each(|&f| self.of[f as usize] = b);
-        #[cfg(feature = "study")]
-        if knob("JLOG", 0.0) > 0.0 {
-            let tri = |f: u32| self.m.tris[f as usize].iter().map(|t| t.map(|c| self.uv[c as usize])).collect::<Vec<_>>();
-            let inside = |t: &[V2; 3], p: V2| (0..3).all(|k| { let (a, b) = (t[k], t[(k + 1) % 3]); (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 1e-9 * ((b[0] - a[0]).hypot(b[1] - a[1])) });
-            let mid = |t: &[V2; 3]| [(t[0][0] + t[1][0] + t[2][0]) / 3.0, (t[0][1] + t[1][1] + t[2][1]) / 3.0];
-            let old: Vec<[V2; 3]> = self.pieces[b as usize].as_ref().unwrap().faces.iter().flat_map(|&f| tri(f)).collect();
-            let new: Vec<[V2; 3]> = faces.iter().flat_map(|&f| tri(f)).collect();
-            if new.iter().any(|t| old.iter().any(|o| inside(o, mid(t)) || inside(t, mid(o)))) {
-                eprintln!("疊到了 面 {} 接到 {} 條 {} 網 {}", faces.len(), old.len(), chain.len(), self.log.len());
-                eprintln!("  新 {:?}", new.iter().take(6).collect::<Vec<_>>());
-                eprintln!("  線 {:?}", chain.iter().map(|&c| [self.uv[c as usize], self.uv[self.m.next[c as usize] as usize]]).collect::<Vec<_>>());
-                eprintln!("  外圈 {:?}", self.pieces[b as usize].as_ref().unwrap().rim.iter().map(|&c| [self.uv[c as usize], self.uv[self.m.next[c as usize] as usize]]).collect::<Vec<_>>());
-            }
-        }
         let gone: HashSet<u32> = chain.iter().map(|&c| self.m.twin[c as usize]).collect();
         let mut q = self.pieces[b as usize].take().unwrap();
         self.log.push((b, q.faces.len(), q.rim.clone(), q.area));
@@ -726,7 +705,7 @@ impl<'a> Attach<'a> {
         let mut fresh: HashSet<u32> = (0..self.pieces.len() as u32).collect();
         for _ in 0..6 {
             let mut list: Vec<(f64, u32)> = self.pieces.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (p.area, i as u32, p.faces[0])))
-                .filter(|x| self.zone[x.2 as usize] != 0 && (x.0 < 0.3 * self.size[&self.zone[x.2 as usize]] || x.0 < knob("ATS", 0.01) * self.total)).map(|x| (x.0, x.1)).collect();
+                .filter(|x| self.zone[x.2 as usize] != 0 && (x.0 < 0.3 * self.size[&self.zone[x.2 as usize]] || x.0 < knob("ATS", 0.01) * self.total || self.size[&self.zone[x.2 as usize]] < knob("ATC", 0.15) * self.total)).map(|x| (x.0, x.1)).collect();
             list.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             let mut now = HashSet::default();
             for (_, a) in list {
