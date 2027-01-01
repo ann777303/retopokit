@@ -610,7 +610,7 @@ impl<'a> Work<'a> {
                     if let Some(at) = spread(m, faces) {
                         let r = self.solve(faces, Some(&|c: u32| at[&m.v[c as usize]]), &Effort { net: true, ..self.effort(goal) });
                         // 擠得有點多，而且有大片側壁可以分出去的，就先分
-                        if let Some((uv, q)) = r.filter(|r| r.1.mean <= accept || r.1.mean < knob("NET", 1.5) && layers(m, faces).is_none()) {
+                        if let Some((uv, q)) = r.filter(|r| r.1.mean <= accept || r.1.mean < knob("NET", 1.4) && layers(m, faces).is_none()) {
                             let slot = self.charts.len() as u32;
                             self.charts.push(None);
                             self.put(slot, faces.to_vec(), &uv, q);
@@ -3135,7 +3135,7 @@ fn clues(m: &Mesh, mirror: Option<&Mirror>, quick: bool) -> (Vec<u32>, Vec<(Vec<
     let all = groups.into_iter().map(|g| {
         let count = g.iter().map(|&f| limbs[f as usize]).collect::<HashSet<u32>>().len();
         let prop = crate::panels::is_prop(m, &g, count);
-        let (e, x) = crate::seams::features(m, &g, &limbs, prop, quick);
+        let (e, x) = crate::seams::features(m, &g, &limbs, prop, quick && prop);
         (g, e, x)
     }).collect();
     (limbs, all)
@@ -3560,6 +3560,11 @@ fn rings(m: &Mesh, faces: &[u32], out: &mut [u32], next: &mut u32) {
             continue;
         }
         let sum = |t: &dyn Fn(f64) -> bool| l.iter().filter(|&&f| t(m.normal[f as usize][k])).map(|&f| m.area[f as usize]).sum::<f64>();
+        // 開了很多洞的塔樓、燈罩不是瓶子；面很多的（貼標籤的瓶子）洞邊很乾淨，照樣分
+        let own: HashSet<u32> = l.iter().copied().collect();
+        if l.len() < 1000 && loops_around(m, &l, &own) > 2 {
+            continue;
+        }
         let straight = sum(&|t| t.abs() < 0.12) > knob("CYL", 0.3) * area;
         // 底是平的才切；圓頂的尖端留在瓶身上
         let flat = [-1.0, 1.0].map(|s| { let cap = sum(&|t| s * t > 0.7); cap > 0.02 * area && (straight || sum(&|t| s * t > 0.97) > 0.4 * cap) });
@@ -3743,7 +3748,7 @@ fn ball(m: &Mesh, faces: &[u32]) -> Option<Ball> {
     // 棒球的縫線、表面的小凹凸不算，佔的面積要很小
     let odd: f64 = faces.iter().filter(|&&f| way * dot(m.normal[f as usize], sub(center(f), mid)) < 0.5 * small).map(|&f| m.area[f as usize]).sum();
     let all: f64 = faces.iter().map(|&f| m.area[f as usize]).sum();
-    if odd > knob("BODD", 0.06) * all {
+    if odd > if faces.len() > 2000 { knob("BODD", 0.06) * all } else { 0.0 } {
         return None;
     }
     // 沿著哪個方向切最直；差不多的話分前後，正面才會是完整的一片
