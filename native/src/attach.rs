@@ -464,10 +464,12 @@ impl<'a> Attach<'a> {
         let thin = 2.0 * a.area / a.round.max(1e-300) / b.area.sqrt();
         let much = a.area > knob("ATB", 0.35) * b.area;
         // 很細的長條：倒角、板子的厚度、洞的邊
-        let slim = thin < knob("ATW", 0.035) || 4.0 * a.area / (a.round * a.round) < knob("ATR", 0.08);
+        let narrow = 4.0 * a.area / (a.round * a.round) < knob("ATR", 0.08);
+        let slim = thin < knob("ATW", 0.035) || narrow;
         // 整個物件裡的小零件（鍵帽、小盒子）：看零件有多大，不是看這一面有多大
         let little = a.area < knob("ATS", 0.01) * self.total || self.size[&z] < knob("ATC", 0.15) * self.total;
-        let limit = if much && !little {
+        let limit = if much && !little || narrow && share < knob("ATN", 0.3) {
+            // 細條只黏一小段，其他的會像尾巴一樣拖在外面
             return None;
         } else if !much && part < 0.3 * knob("AT0", 0.0005) && share > 0.15 {
             knob("ALT", 1.5)
@@ -543,7 +545,7 @@ impl<'a> Attach<'a> {
                     }
                 }
                 // 折角處剪開，一段一段貼
-                if let Some(parts) = self.snip(&p.faces, chain, *closed).filter(|l| l.len() <= 24) {
+                if let Some(parts) = self.snip(&p.faces, chain, *closed).filter(|l| l.len() <= knob("ATK", 8.0) as usize) {
                     if self.flaps(a, b, &p, parts, chain, *closed, limit) {
                         return Some(b);
                     }
