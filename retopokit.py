@@ -3669,7 +3669,7 @@ def _report_unwrap(done, old, verb):
         verb, what, round((worst - 1.0) * 100))
     loose = sum(d[3] for d in done)
     if loose > 3:
-        text += u"。這個模型有 %d 條邊的點疊在一起但沒有合併，那些地方一定會切開；先選起來按 Edit Mesh → Merge 再拆，片數會少" % loose
+        text += u"。這個模型有 %d 條邊的點疊在一起但沒有合併，這次先當成連著來拆；在 UV 編輯器裡點選時還是會分開，想要真的連著，就先選起來按 Edit Mesh → Merge 再拆" % loose
     return text
 
 

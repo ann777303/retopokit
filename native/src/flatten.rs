@@ -350,7 +350,7 @@ impl System {
 /// 只傳角度不傳位置，細溝、倒角的誤差才不會越傳越大。可能疊在一起或有翻面，只拿來當起點。
 fn unfold(patch: &Patch, tris: &[Tri], sys: &mut System) -> Vec<V2> {
     let n = patch.pos.len();
-    let mut edge: std::collections::HashMap<(u32, u32), Vec<u32>> = std::collections::HashMap::with_capacity(patch.tris.len() * 2);
+    let mut edge: crate::geom::HashMap<(u32, u32), Vec<u32>> = crate::geom::HashMap::with_capacity_and_hasher(patch.tris.len() * 2, Default::default());
     for (i, t) in patch.tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -861,6 +861,18 @@ fn descend(patch: &Patch, tris: &[Tri], sys: &mut System, mut x: Vec<V2>, effort
 
 /// 邊界有沒有自己交叉。沒有面翻過去、邊界又不交叉，整塊就不會重疊。
 pub fn overlaps(patch: &Patch, x: &[V2]) -> bool {
+    // 每個三角形都是正的，還是可能繞著一個點轉超過一圈
+    let mut round = vec![0.0; x.len()];
+    for t in &patch.tris {
+        for k in 0..3 {
+            let [o, p, q] = [0, 1, 2].map(|i| x[t[(k + i) % 3] as usize]);
+            let (p, q) = ([p[0] - o[0], p[1] - o[1]], [q[0] - o[0], q[1] - o[1]]);
+            round[t[k] as usize] += (p[0] * q[1] - p[1] * q[0]).atan2(p[0] * q[0] + p[1] * q[1]);
+        }
+    }
+    if round.iter().any(|a| *a > 2.0 * std::f64::consts::PI + 0.02) {
+        return true;
+    }
     crossings(patch, x, true).map_or(true, |l| !l.is_empty())
 }
 
@@ -895,7 +907,7 @@ fn crossings(patch: &Patch, x: &[V2], first: bool) -> Option<Vec<u32>> {
     let size = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-300);
     let cell = (total / segs.len() as f64).max(size / 1000.0);
     let at = |v: f64, k: usize| ((v - lo[k]) / cell) as i32;
-    let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+    let mut grid: crate::geom::HashMap<(i32, i32), Vec<usize>> = crate::geom::HashMap::default();
     for (i, s) in segs.iter().enumerate() {
         let (a, b) = (x[s[0] as usize], x[s[1] as usize]);
         for gx in at(a[0].min(b[0]), 0)..=at(a[0].max(b[0]), 0) {
@@ -1002,7 +1014,7 @@ pub fn squared(patch: &Patch, x: &[V2], limit: f64, until: std::time::Instant) -
         }
         // 一個點同時在兩條同方向的邊上時，歸比較長的那條
         sides.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut used = [std::collections::HashSet::new(), std::collections::HashSet::new()];
+        let mut used = [crate::geom::HashSet::default(), crate::geom::HashSet::default()];
         for (way, _, on) in sides {
             let on: Vec<usize> = on.into_iter().filter(|&v| used[way].insert(v)).collect();
             if on.len() < 2 {

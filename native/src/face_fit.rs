@@ -692,7 +692,7 @@ fn subdivide(v: &[V3], w: &[f64], faces: &[Vec<u32>]) -> (Vec<V3>, Vec<f64>, Vec
         pts.push(mul(f.iter().fold([0.; 3], |s, &i| add(s, v[i as usize])), k));
         wts.push(f.iter().map(|&i| w[i as usize]).sum::<f64>() * k);
     }
-    let mut at = std::collections::HashMap::with_capacity(e.len());
+    let mut at = crate::geom::HashMap::with_capacity_and_hasher(e.len(), Default::default());
     let (mut fsum, mut fcnt) = (vec![[0.; 3]; n], vec![0f64; n]);
     let (mut msum, mut mcnt) = (vec![[0.; 3]; n], vec![0f64; n]);
     let (mut bsum, mut bcnt) = (vec![[0.; 3]; n], vec![0u32; n]);

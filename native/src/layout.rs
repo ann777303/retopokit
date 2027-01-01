@@ -2,7 +2,8 @@
 //! 位置用格子算：每一片畫成一格一格的形狀，所以可以塞進別片的洞和凹處。
 
 use crate::geom::{cross, len, sub, V3};
-use std::collections::HashMap;
+use crate::geom::{HashMap};
+
 
 pub type V2 = [f64; 2];
 
@@ -308,7 +309,7 @@ fn place(ps: &[Piece], order: &[usize], k: f64, gap: usize, pull: f64) -> Option
     let mut at: Vec<Option<[usize; 2]>> = vec![None; ps.len()];
     let (mut ext, mut top) = (0usize, 0usize);
     // 每個零件、每個物件目前放在哪
-    let mut mid: HashMap<(i32, usize), (V2, f64)> = HashMap::new();
+    let mut mid: HashMap<(i32, usize), (V2, f64)> = HashMap::default();
     for &i in order {
         let p = &ps[i];
         let s = raster(&p.tris, p.lo, p.hi, k, gap);
@@ -384,7 +385,11 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     uv.iter().for_each(|u| (0..2).for_each(|k| { lo[k] = lo[k].min(u[k]); hi[k] = hi[k].max(u[k]); }));
     let same = 1e-7 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-300);
-    let mut edges: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
+    // 點沒有合併、但是位置接在一起的邊：拆的時候當成連著，排的時候也要一起動
+    let real = ids;
+    let corners: Vec<Vec<usize>> = (0..nf).map(|f| (off[f]..off[f + 1]).collect()).collect();
+    let ids = &if counts.iter().all(|&c| c > 2) { crate::unwrap::weld(points, &corners, ids, owner) } else { ids.to_vec() }[..];
+    let mut edges: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::default();
     let mut list = Vec::new();
     for f in 0..nf {
         for c in off[f]..off[f + 1] {
@@ -402,8 +407,8 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
     let root = crate::seams::root;
     let ends = |f: usize, c: usize| { let d = next(f, c); if ids[c] <= ids[d] { [c, d] } else { [d, c] } };
     let close = |a: usize, b: usize| match names {
-        Some(n) => n[a] == n[b],
-        None => (uv[a][0] - uv[b][0]).abs() <= same && (uv[a][1] - uv[b][1]).abs() <= same,
+        Some(n) if real[a] == real[b] => n[a] == n[b],
+        _ => (uv[a][0] - uv[b][0]).abs() <= same && (uv[a][1] - uv[b][1]).abs() <= same,
     };
     let mut rim = Vec::new();
     for e in &list {
@@ -429,7 +434,7 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
     }
     // 只在一個點相連的也要一起動，不然那個 UV 不知道要跟誰
     if let Some(names) = names {
-        let mut first: HashMap<i32, usize> = HashMap::new();
+        let mut first: HashMap<i32, usize> = HashMap::default();
         for f in 0..nf {
             for c in off[f]..off[f + 1] {
                 let g = *first.entry(names[c]).or_insert(f);
@@ -438,7 +443,7 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
             }
         }
     }
-    let mut number: HashMap<u32, usize> = HashMap::new();
+    let mut number: HashMap<u32, usize> = HashMap::default();
     let of: Vec<usize> = (0..nf).map(|f| { let r = root(&mut up, f as u32); let n = number.len(); *number.entry(r).or_insert(n) }).collect();
     let n = number.len();
     let mut faces = vec![Vec::new(); n];
@@ -469,7 +474,7 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
         ps.push(Piece { tris, lo, hi, area, near: Vec::new(), part: root(&mut solid, faces[i][0] as u32) as usize, owner: owner.get(faces[i][0]).copied().unwrap_or(0) });
     }
     // 哪些片在 3D 上相連，接縫在各自的哪裡
-    let mut link: HashMap<(usize, usize), (f64, V2, V2)> = HashMap::new();
+    let mut link: HashMap<(usize, usize), (f64, V2, V2)> = HashMap::default();
     for e in &list {
         let l = &edges[e];
         let long = len(sub(points[e.0 as usize], points[e.1 as usize]));
@@ -487,8 +492,8 @@ pub fn arrange(points: &[V3], counts: &[i32], ids: &[i32], owner: &[i32], names:
         }
     }
     // 左右對稱的兩片也放在一起
-    let mut twins: HashMap<(i32, i64, i64, i64), Vec<usize>> = HashMap::new();
-    let mut span: HashMap<i32, (f64, f64)> = HashMap::new();
+    let mut twins: HashMap<(i32, i64, i64, i64), Vec<usize>> = HashMap::default();
+    let mut span: HashMap<i32, (f64, f64)> = HashMap::default();
     for f in 0..nf {
         for c in off[f]..off[f + 1] {
             let x = points[ids[c] as usize][0];

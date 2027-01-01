@@ -5,7 +5,8 @@
 use crate::geom::{cross, dot, len, sub, V3};
 use crate::unwrap::{Mesh, NONE};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use crate::geom::{HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// 線索的數量
 pub const N: usize = 63;
@@ -163,27 +164,68 @@ pub(crate) fn root(up: &mut [u32], mut a: u32) -> u32 {
 }
 
 /// 沿著 c 這條邊的方向，一條接一條往前走，每一步選最直、也夠折的邊。
-fn follow(m: &Mesh, star: &HashMap<u32, Vec<u32>>, fit: &dyn Fn(usize) -> bool, c: usize, forward: bool, reach: f64, seen: &mut dyn FnMut(u32, u32, f64)) -> bool {
+/// 每個點接出去的邊，照順序串起來。
+struct Star {
+    /// 點 -> 第一個 item 的編號加一；0 是沒有
+    head: Vec<u32>,
+    tail: Vec<u32>,
+    count: Vec<u32>,
+    item: Vec<Ray>,
+}
+
+struct Ray {
+    corner: u32,
+    /// 另一端的點
+    to: u32,
+    next: u32,
+    dir: V3,
+}
+
+impl Star {
+    fn new(points: usize) -> Star {
+        Star { head: vec![0; points], tail: vec![0; points], count: vec![0; points], item: Vec::new() }
+    }
+
+    fn add(&mut self, m: &Mesh, at: u32, to: u32, corner: u32) {
+        self.item.push(Ray { corner, to, next: 0, dir: unit(sub(m.p[to as usize], m.p[at as usize])) });
+        let (i, a) = (self.item.len() as u32, at as usize);
+        if self.head[a] == 0 {
+            self.head[a] = i;
+        } else {
+            self.item[self.tail[a] as usize - 1].next = i;
+        }
+        self.tail[a] = i;
+        self.count[a] += 1;
+    }
+
+    fn of(&self, v: u32) -> impl Iterator<Item = &Ray> {
+        let mut i = self.head[v as usize];
+        std::iter::from_fn(move || {
+            let r = self.item.get((i as usize).wrapping_sub(1))?;
+            i = r.next;
+            Some(r)
+        })
+    }
+}
+
+fn follow(m: &Mesh, star: &Star, fit: &dyn Fn(usize) -> bool, c: usize, forward: bool, reach: f64, seen: &mut dyn FnMut(u32, u32, f64)) -> bool {
     let ends = |c: usize| (m.v[c], m.v[m.next[c] as usize]);
     let same = |a: usize, b: usize| a == b || m.twin[a] == b as u32;
     let (a, b) = ends(c);
-    let (mut from, mut at) = if forward { (a, b) } else { (b, a) };
+    let (from, mut at) = if forward { (a, b) } else { (b, a) };
     let (mut now, mut gone) = (c, 0.0);
+    let mut d = unit(sub(m.p[at as usize], m.p[from as usize]));
     for _ in 0..256 {
-        let d = unit(sub(m.p[at as usize], m.p[from as usize]));
         let mut best = (0.64, NONE, 0);
-        for &k in star.get(&at).map_or(&[][..], |l| l) {
-            let k = k as usize;
-            if same(k, now) || !fit(k) {
-                continue;
-            }
-            let (x, y) = ends(k);
-            let to = if x == at { y } else { x };
-            let s = dot(d, unit(sub(m.p[to as usize], m.p[at as usize])));
-            if s > best.0 {
-                best = (s, k as u32, to);
+        let mut way = d;
+        for r in star.of(at) {
+            let s = dot(d, r.dir);
+            if s > best.0 && !same(r.corner as usize, now) && fit(r.corner as usize) {
+                best = (s, r.corner, r.to);
+                way = r.dir;
             }
         }
+        d = way;
         if best.1 == NONE {
             return false;
         }
@@ -196,7 +238,6 @@ fn follow(m: &Mesh, star: &HashMap<u32, Vec<u32>>, fit: &dyn Fn(usize) -> bool, 
         if gone > reach {
             return false;
         }
-        from = at;
         at = best.2;
     }
     false
@@ -204,12 +245,13 @@ fn follow(m: &Mesh, star: &HashMap<u32, Vec<u32>>, fit: &dyn Fn(usize) -> bool, 
 
 /// 一個零件裡每條內部邊的線索。回傳 (面角, 線索)，面角取比較小的那一個。
 /// limbs 是照規則分出來的身體部位，prop 是規則覺得像不像道具。
-pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>, Vec<[f32; N]>) {
+/// quick：面很多的時候，平順的地方隔一條才算一條。沒算的邊排在最後面，由呼叫的人照旁邊的補。
+pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool, quick: bool) -> (Vec<u32>, Vec<[f32; N]>) {
     let area: f64 = faces.iter().map(|&f| m.area[f as usize]).sum::<f64>().max(1e-300);
     let size = area.sqrt();
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    let mut star: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut vn: HashMap<u32, V3> = HashMap::new();
+    let mut star = Star::new(m.p.len());
+    let mut vn = vec![[0.0; 3]; m.p.len()];
     let mut edges = Vec::new();
     let mut bend = vec![0.0; m.v.len()];
     let (mut open, mut wire) = (0.0, 0.0);
@@ -217,7 +259,7 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         for c in m.corners(f) {
             let p = m.p[m.v[c] as usize];
             (0..3).for_each(|k| { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); });
-            let n = vn.entry(m.v[c]).or_insert([0.0; 3]);
+            let n = &mut vn[m.v[c] as usize];
             (0..3).for_each(|k| n[k] += m.normal[f as usize][k] * m.area[f as usize]);
             let t = m.twin[c];
             if t == NONE {
@@ -230,8 +272,9 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
                 }
             }
             if t == NONE || (c as u32) < t {
-                star.entry(m.v[c]).or_default().push(c as u32);
-                star.entry(m.v[m.next[c] as usize]).or_default().push(c as u32);
+                let (a, b) = (m.v[c], m.v[m.next[c] as usize]);
+                star.add(m, a, b, c as u32);
+                star.add(m, b, a, c as u32);
             }
         }
     }
@@ -241,21 +284,22 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
     // 每條邊在這個零件裡算多折
     let mut rank = edges.clone();
     rank.sort_unstable_by(|&a, &b| bend[a as usize].total_cmp(&bend[b as usize]).then(a.cmp(&b)));
-    let mut place: HashMap<u32, f64> = HashMap::new();
+    let mut place = vec![0.0; m.v.len()];
     let mut run = 0.0;
     for &c in &rank {
         run += m.elen[c as usize];
-        place.insert(c, run / wire.max(1e-300));
+        place[c as usize] = run / wire.max(1e-300);
     }
     let share = |t: f64| edges.iter().filter(|&&c| bend[c as usize] >= t).map(|&c| m.elen[c as usize]).sum::<f64>() / size;
     let hard = [20.0, 40.0, 70.0].map(share);
     // 從折超過某個角度的邊切開，兩邊各是多大一塊
-    let index: HashMap<u32, u32> = faces.iter().enumerate().map(|(i, &f)| (f, i as u32)).collect();
+    let mut index = vec![0u32; m.area.len()];
+    faces.iter().enumerate().for_each(|(i, &f)| index[f as usize] = i as u32);
     let floods: Vec<(f64, Vec<f64>, Vec<u32>)> = [12.0, 25.0, 38.0, 52.0, 70.0].iter().map(|&t| {
         let mut up: Vec<u32> = (0..faces.len() as u32).collect();
         for &c in &edges {
             if bend[c as usize] < t {
-                let (a, b) = (index[&m.face[c as usize]], index[&m.face[m.twin[c as usize] as usize]]);
+                let (a, b) = (index[m.face[c as usize] as usize], index[m.face[m.twin[c as usize] as usize] as usize]);
                 let (a, b) = (root(&mut up, a), root(&mut up, b));
                 up[a.max(b) as usize] = a.min(b);
             }
@@ -273,11 +317,12 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         let (r, a) = ((1.0 - y * y).sqrt(), 2.399963229728653 * i as f64);
         [r * a.cos(), y, r * a.sin()]
     }).collect();
-    let mut verts: Vec<u32> = vn.keys().copied().collect();
+    let mut verts: Vec<u32> = faces.iter().flat_map(|&f| m.corners(f)).map(|c| m.v[c]).collect();
     verts.sort_unstable();
+    verts.dedup();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let look = |v: u32| {
-        let n = unit(vn[&v]);
+        let n = unit(vn[v as usize]);
         let p = m.p[v as usize];
         let o = [0, 1, 2].map(|k| p[k] + 2e-3 * size * n[k]);
         let (mut free, mut all) = (0.0, 0.0);
@@ -291,24 +336,30 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         let q = [0, 1, 2].map(|k| p[k] - 2e-3 * size * n[k]);
         (free / f64::max(all, 1e-9), rays.hit(q, n.map(|k| -k), size, false) / size)
     };
-    let seen: HashMap<u32, (f64, f64)> = std::thread::scope(|s| {
+    let (mut open_, mut thick) = (vec![0.0; m.p.len()], vec![0.0; m.p.len()]);
+    std::thread::scope(|s| {
         let jobs: Vec<_> = verts.chunks(verts.len().div_ceil(threads).max(1)).map(|l| s.spawn(|| l.iter().map(|&v| (v, look(v))).collect::<Vec<_>>())).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        for (v, (a, b)) in jobs.into_iter().flat_map(|j| j.join().unwrap()) {
+            open_[v as usize] = a;
+            thick[v as usize] = b;
+        }
     });
+    let seen = |v: u32| (open_[v as usize], thick[v as usize]);
     // 每個點缺多少角度（尖的地方是正的，馬鞍面是負的）、離整個形狀的中央多遠
-    let mut lack: HashMap<u32, f64> = verts.iter().map(|&v| (v, 360.0)).collect();
+    let mut lack = vec![0.0; m.p.len()];
+    verts.iter().for_each(|&v| lack[v as usize] = 360.0);
     for &f in faces {
         for c in m.corners(f) {
             let q = |c: u32| m.p[m.v[c as usize] as usize];
             let (a, b) = (unit(sub(q(m.next[c]), q(c as u32))), unit(sub(q(m.prev[c]), q(c as u32))));
-            *lack.get_mut(&m.v[c]).unwrap() -= angle(a, b);
+            lack[m.v[c] as usize] -= angle(a, b);
             if m.twin[c] == NONE {
-                *lack.get_mut(&m.v[c]).unwrap() -= 180.0;
+                lack[m.v[c] as usize] -= 180.0;
             }
         }
     }
     let middle = centrality(m, &star, &verts, &m.elen, size);
-    let ways = faces.iter().map(|&f| limbs[f as usize]).collect::<std::collections::HashSet<u32>>().len() as f64;
+    let ways = faces.iter().map(|&f| limbs[f as usize]).collect::<crate::geom::HashSet<u32>>().len() as f64;
     let one = |c: usize, path: &mut [Vec<(f64, u32, u32)>; 2]| {
         let t = m.twin[c] as usize;
         let (f, g) = (m.face[c] as usize, m.face[t] as usize);
@@ -323,7 +374,7 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         let mut put = |v: f64| { x[i] = v as f32; i += 1; };
         put(bend[c]);
         put(bend[c] * sign(n0, n1));
-        put(place[&(c as u32)]);
+        put(place[c]);
         put(m.elen[c] / size);
         // 往兩邊走出去一段距離後，兩邊的面差幾度
         walk(m, c, 0.5 * size, &mut path[0]);
@@ -376,10 +427,10 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         put(low);
         put(turn);
         for (t, sum, home) in &floods {
-            let (a, b) = (home[index[&(f as u32)] as usize], home[index[&(g as u32)] as usize]);
+            let (a, b) = (home[index[f] as usize], home[index[g] as usize]);
             put(if bend[c] < *t { -2.0 } else if a == b { -1.0 } else { sum[a as usize].min(sum[b as usize]) });
         }
-        let (s, u) = (seen[&m.v[c]], seen[&m.v[m.next[c] as usize]]);
+        let (s, u) = (seen(m.v[c]), seen(m.v[m.next[c] as usize]));
         put(0.5 * (s.0 + u.0));
         put(s.0.min(u.0));
         put(0.5 * (s.1 + u.1));
@@ -401,7 +452,7 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
         put(open / size);
         hard.iter().for_each(|&h| put(h));
         let (va, vb) = (m.v[c], m.v[m.next[c] as usize]);
-        let (k, l) = (lack[&va], lack[&vb]);
+        let (k, l) = (lack[va as usize], lack[vb as usize]);
         put(k + l);
         put(k.abs().max(l.abs()));
         // 順著這條邊往前後走，表面自己彎多少
@@ -416,20 +467,28 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
                     }
                 });
             }
-            put(angle(unit(vn[&end[0]]), unit(vn[&end[1]])));
+            put(angle(unit(vn[end[0] as usize]), unit(vn[end[1] as usize])));
         }
         put((limbs[f] != limbs[g]) as i32 as f64);
         put(prop as i32 as f64);
         put(ways);
-        let (k, l) = (middle[&va], middle[&vb]);
+        let (k, l) = (middle[va as usize], middle[vb as usize]);
         put(0.5 * (k + l));
         put((k - l).abs() / (m.elen[c] / size).max(1e-6));
         put(m.p[va as usize].iter().zip(m.p[vb as usize]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / m.elen[c].max(1e-300));
-        put(star[&va].len().max(star[&vb].len()) as f64);
+        put(star.count[va as usize].max(star.count[vb as usize]) as f64);
         x
     };
+    let mut asked = edges.len();
+    if quick && faces.len() > crate::unwrap::knob("QF", 20000.0) as usize {
+        let (mut own, rest): (Vec<(usize, u32)>, Vec<(usize, u32)>) = edges.iter().copied().enumerate().partition(|&(i, c)| i % 2 == 0 || bend[c as usize] > 5.0);
+        asked = own.len();
+        own.extend(rest);
+        edges = own.into_iter().map(|x| x.1).collect();
+    }
+    let todo = &edges[..asked];
     let out = std::thread::scope(|s| {
-        let jobs: Vec<_> = edges.chunks(edges.len().div_ceil(threads).max(1)).map(|l| s.spawn(|| {
+        let jobs: Vec<_> = todo.chunks(todo.len().div_ceil(threads).max(1)).map(|l| s.spawn(|| {
             let mut path = [Vec::new(), Vec::new()];
             l.iter().map(|&c| one(c as usize, &mut path)).collect::<Vec<_>>()
         })).collect();
@@ -439,48 +498,49 @@ pub fn features(m: &Mesh, faces: &[u32], limbs: &[u32], prop: bool) -> (Vec<u32>
 }
 
 /// 每個點到其他地方平均多遠（最中央是 0，最末端是 1）。
-fn centrality(m: &Mesh, star: &HashMap<u32, Vec<u32>>, verts: &[u32], elen: &[f64], size: f64) -> HashMap<u32, f64> {
+fn centrality(m: &Mesh, star: &Star, verts: &[u32], elen: &[f64], size: f64) -> Vec<f64> {
     let from = |s: u32| {
-        let mut d: HashMap<u32, f64> = HashMap::with_capacity(verts.len());
+        let mut d = vec![0.0; m.p.len()];
+        let mut done = vec![false; m.p.len()];
         let mut heap = BinaryHeap::from([Link { key: 0.0, a: s, b: 0 }]);
         while let Some(x) = heap.pop() {
-            if d.contains_key(&x.a) {
+            if std::mem::replace(&mut done[x.a as usize], true) {
                 continue;
             }
-            d.insert(x.a, -x.key);
-            for &c in &star[&x.a] {
-                let c = c as usize;
-                let w = if m.v[c] == x.a { m.v[m.next[c] as usize] } else { m.v[c] };
-                if !d.contains_key(&w) {
-                    heap.push(Link { key: x.key - elen[c], a: w, b: 0 });
+            d[x.a as usize] = -x.key;
+            for r in star.of(x.a) {
+                if !done[r.to as usize] {
+                    heap.push(Link { key: x.key - elen[r.corner as usize], a: r.to, b: 0 });
                 }
             }
         }
-        d
+        (d, done)
     };
     // 挑幾個散得最開的點當代表
-    let mut sum: HashMap<u32, f64> = verts.iter().map(|&v| (v, 0.0)).collect();
-    let mut near: HashMap<u32, f64> = verts.iter().map(|&v| (v, f64::INFINITY)).collect();
+    let mut sum = vec![0.0; m.p.len()];
+    let mut near = vec![0.0; m.p.len()];
+    verts.iter().for_each(|&v| near[v as usize] = f64::INFINITY);
     let mut s = verts[0];
     for round in 0..9 {
-        let d = from(s);
+        let (d, done) = from(s);
         let mut far = (-1.0, s);
         for &v in verts {
-            let k = d.get(&v).copied().unwrap_or(2.0 * size);
+            let i = v as usize;
+            let k = if done[i] { d[i] } else { 2.0 * size };
             if round > 0 {
-                *sum.get_mut(&v).unwrap() += k;
-                let n = near.get_mut(&v).unwrap();
-                *n = n.min(k);
+                sum[i] += k;
+                near[i] = f64::min(near[i], k);
             }
-            let n = if round > 0 { near[&v] } else { k };
+            let n = if round > 0 { near[i] } else { k };
             if n > far.0 {
                 far = (n, v);
             }
         }
         s = far.1;
     }
-    let (lo, hi) = sum.values().fold((f64::INFINITY, 0.0f64), |a, &b| (a.0.min(b), a.1.max(b)));
-    sum.into_iter().map(|(v, k)| (v, (k - lo) / (hi - lo).max(1e-12))).collect()
+    let (lo, hi) = verts.iter().fold((f64::INFINITY, 0.0f64), |a, &v| (a.0.min(sum[v as usize]), a.1.max(sum[v as usize])));
+    verts.iter().for_each(|&v| sum[v as usize] = (sum[v as usize] - lo) / (hi - lo).max(1e-12));
+    sum
 }
 
 #[derive(Clone, Copy)]
@@ -585,8 +645,8 @@ fn bevels(m: &Mesh, faces: &[u32], edges: &[u32], score: &mut [f64]) {
     let index: HashMap<u32, u32> = faces.iter().enumerate().map(|(i, &f)| (f, i as u32)).collect();
     let home = grow(m, faces, edges, score, crate::unwrap::knob("EASY", -1.5), 0.0);
     let ends = |c: u32| (home[index[&m.face[c as usize]] as usize], home[index[&m.face[m.twin[c as usize] as usize]] as usize]);
-    let mut area: HashMap<u32, f64> = HashMap::new();
-    let mut rim: HashMap<u32, f64> = HashMap::new();
+    let mut area: HashMap<u32, f64> = HashMap::default();
+    let mut rim: HashMap<u32, f64> = HashMap::default();
     let mut near: BTreeMap<u32, BTreeMap<u32, (f64, f64)>> = BTreeMap::new();
     for (i, &f) in faces.iter().enumerate() {
         *area.entry(home[i]).or_default() += m.area[f as usize];
@@ -603,7 +663,7 @@ fn bevels(m: &Mesh, faces: &[u32], edges: &[u32], score: &mut [f64]) {
             }
         }
     }
-    let mut change: HashMap<(u32, u32), f64> = HashMap::new();
+    let mut change: HashMap<(u32, u32), f64> = HashMap::default();
     for (&a, l) in near.iter().filter(|q| 2.0 * area[q.0] < wide * rim[q.0]) {
         let mut side: Vec<(f64, u32)> = l.iter().filter(|q| q.1 .0 > 0.25 * rim[&a]).map(|(&b, e)| (e.1 / e.0, b)).collect();
         side.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
@@ -671,7 +731,7 @@ fn strips(m: &Mesh, faces: &[u32], edges: &[u32], score: &[f64], index: &HashMap
     }
     // 整圈倒角連成一張網（箱子的每條邊都有倒角）：把網子拆開，每一段跟著旁邊的大面
     let limit = crate::unwrap::knob("STRIP", 0.25);
-    let net: std::collections::HashSet<u32> = (0..n as u32).filter(|&i| {
+    let net: crate::geom::HashSet<u32> = (0..n as u32).filter(|&i| {
         let (l, k) = near[i as usize].values().fold((0.0, 0.0), |s, e| (s.0 + e.0, s.1 + e.1));
         up[i as usize] == i && near[i as usize].len() > 2 && k < limit * l && 2.0 * area[i as usize] < crate::unwrap::knob("THIN", 0.05) * size * rim[i as usize]
     }).collect();

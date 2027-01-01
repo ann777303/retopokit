@@ -6,7 +6,8 @@
 
 use crate::geom::{cross, dist2, len, sub};
 use crate::unwrap::{Flow, Mesh, Mirror, Near, NONE};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use crate::geom::{HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::f64::consts::PI;
 
 /// 從一塊面建出來的圖。頂點和面都用自己的編號。
@@ -33,7 +34,7 @@ struct Cut {
 impl<'a> Area<'a> {
     fn new(m: &'a Mesh, faces: Vec<u32>) -> Area<'a> {
         let index: HashMap<u32, usize> = faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
-        let mut ids: HashMap<u32, u32> = HashMap::new();
+        let mut ids: HashMap<u32, u32> = HashMap::default();
         let mut verts = Vec::new();
         let corner: Vec<Vec<u32>> = faces
             .iter()
@@ -149,7 +150,7 @@ impl<'a> Area<'a> {
         (0..n).for_each(|i| share[own[i]] += weight[i]);
         let mean: Vec<f64> = (0..n).map(|i| all.iter().zip(&share).map(|(d, w)| if d[i].is_finite() { d[i] * w } else { 0.0 }).sum::<f64>()).collect();
         let radius = 0.1 * self.total.sqrt();
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for &s in &seeds {
             let mut s = s;
             for _ in 0..40 {
@@ -443,7 +444,7 @@ fn holes(m: &Mesh, g: &[u32]) -> i64 {
     let joined = |c: u32| m.twin[c as usize] != NONE && inside.contains(&m.face[m.twin[c as usize] as usize]);
     let rim: Vec<u32> = g.iter().flat_map(|&f| m.corners(f)).map(|c| c as u32).filter(|&c| !joined(c)).collect();
     let shared = sum - rim.len();
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::default();
     let mut cracks = 0;
     for &s in &rim {
         if !seen.insert(s) {
@@ -480,14 +481,14 @@ pub fn lattice(m: &Mesh, g: &[u32]) -> bool {
 
 /// 切完剩下的零星碎片併給旁邊。
 fn tidy(m: &Mesh, faces: &[u32], out: &mut [u32], small: f64) {
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::default();
     for &s in faces {
         if !seen.insert(s) {
             continue;
         }
         let mut part = vec![s];
         let mut k = 0;
-        let mut beside: HashMap<u32, f64> = HashMap::new();
+        let mut beside: HashMap<u32, f64> = HashMap::default();
         while k < part.len() {
             for c in m.corners(part[k]) {
                 let t = m.twin[c];
@@ -595,7 +596,7 @@ pub fn dress(m: &Mesh, groups: &[Vec<u32>], raw: &[u32], mirror: Option<&Mirror>
             let hips: Vec<u32> = g.iter().copied().filter(|f| !have.contains(f)).collect();
             let half = halve(m, &hips, &two, s.x, left);
             hips.iter().zip(half).for_each(|(&f, k)| two[k as usize].push(f));
-            jobs.extend(two.into_iter().map(|l| (l, HashSet::new())));
+            jobs.extend(two.into_iter().map(|l| (l, HashSet::default())));
         } else {
             for chain in &limbs {
                 let last = *chain.last().unwrap();
@@ -611,11 +612,11 @@ pub fn dress(m: &Mesh, groups: &[Vec<u32>], raw: &[u32], mirror: Option<&Mirror>
                     }
                 }
                 let area = size_of(&faces);
-                let end = if chain.len() > 1 && size[&last] < 0.33 * area { faces.iter().copied().filter(|&f| raw[f as usize] == last).collect() } else { HashSet::new() };
+                let end = if chain.len() > 1 && size[&last] < 0.33 * area { faces.iter().copied().filter(|&f| raw[f as usize] == last).collect() } else { HashSet::default() };
                 jobs.push((faces, end));
             }
         }
-        let mut done: HashSet<u32> = HashSet::new();
+        let mut done: HashSet<u32> = HashSet::default();
         for (faces, near) in &jobs {
             if faces.iter().any(|f| done.contains(f)) {
                 continue;
@@ -628,7 +629,7 @@ pub fn dress(m: &Mesh, groups: &[Vec<u32>], raw: &[u32], mirror: Option<&Mirror>
             if stands && stance.is_none() || !stands && (near.is_empty() || !tube.fingers(m)) || area < 0.02 * whole {
                 continue;
             }
-            let mut end = if stands { tube.foot(m).unwrap_or_default() } else { HashSet::new() };
+            let mut end = if stands { tube.foot(m).unwrap_or_default() } else { HashSet::default() };
             if end.is_empty() {
                 end = near.clone();
             }
@@ -750,7 +751,7 @@ fn stance(m: &Mesh, g: &[u32], ground: f64, height: f64) -> Option<Stance> {
     // 膝蓋的高度剛好只有兩條腿才算；牛、馬有四條
     let fork = found.as_ref()?.legs.iter().flatten().map(|&f| ys(f).fold(f64::NEG_INFINITY, f64::max)).fold(ground, f64::max);
     let low: HashSet<u32> = g.iter().copied().filter(|&f| ys(f).fold(f64::NEG_INFINITY, f64::max) < ground + 0.5 * (fork - ground)).collect();
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::default();
     let mut count = 0;
     for &s in g.iter().filter(|f| low.contains(f)) {
         if !seen.insert(s) {
@@ -971,8 +972,8 @@ fn toward_toes(m: &Mesh, faces: &[u32]) -> Vec<f64> {
 fn biggest(m: &Mesh, faces: &HashSet<u32>) -> HashSet<u32> {
     let mut left: Vec<u32> = faces.iter().copied().collect();
     left.sort_unstable();
-    let mut seen = HashSet::new();
-    let mut best = (0.0, HashSet::new());
+    let mut seen = HashSet::default();
+    let mut best = (0.0, HashSet::default());
     for s in left {
         if !seen.insert(s) {
             continue;

@@ -1,5 +1,52 @@
 //! 三維向量小工具。
 
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// 標準的雜湊表防惡意輸入，但是慢；這裡的鍵都是自己編的號碼，用簡單的乘法就好。
+#[derive(Default, Clone, Copy)]
+pub struct Fast(u64);
+
+impl Fast {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.wrapping_add(x)).wrapping_mul(0xf1357aea2e62a9c5);
+    }
+}
+
+impl Hasher for Fast {
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut x = [0; 8];
+            x[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(x));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.add(x as u64)
+    }
+    #[inline]
+    fn write_i32(&mut self, x: i32) {
+        self.add(x as u32 as u64)
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.add(x)
+    }
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64)
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fast>>;
+pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fast>>;
+
 pub type V3 = [f64; 3];
 
 #[inline]

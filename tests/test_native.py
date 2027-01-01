@@ -684,7 +684,8 @@ class NativeTest(unittest.TestCase):
         for leg in range(4):
             f = 6 + 6 * leg
             self.assertEqual(len(set(chart[f + i] for i in (0, 1, 4, 5))), 1)
-        self.assertGreaterEqual(len(set(chart[:6])), 3)  # 桌面是大的，照硬邊分
+        self.assertGreaterEqual(len(set(chart[:6])), 2)  # 桌面的上面、下面是分開的，薄薄的四個邊貼在旁邊
+        self.assertLessEqual(k, 2 + 4)
 
     def test_unwrap_balls_in_two_halves(self):
         """球切成前後兩半，不要從極點切成一瓣一瓣；眼球的正面整個圓在一起，沒有從旁邊切進去。"""
@@ -733,6 +734,74 @@ class NativeTest(unittest.TestCase):
             n, mean, chart = cut([turn(p) for p in pts], faces)
             self.assertEqual(n, 3)
             self.assertLess(mean, 1.08)
+
+    def test_unwrap_round_shapes_in_halves(self):
+        """橢圓球、花瓶、燈泡：前後各一片，左右對稱，中間沒有剪進去的口子。"""
+        ball = [(0.0, -1.0)] + [(math.sin(math.pi * j / 16), -math.cos(math.pi * j / 16)) for j in range(1, 16)] + [(0.0, 1.0)]
+        for size in ((1.0, 1.9, 1.0), (1.0, 1.6, 0.8), (1.0, 0.5, 1.0)):
+            pts, faces = turned(ball, 24)
+            pts = [tuple(a * b for a, b in zip(p, size)) for p in pts]
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+            self.assertClean(faces, uv)
+            self.assertEqual(n, 2, size)
+            self.assertLess(mean, 1.13)
+        vase = [(0.0, -1.5), (0.5, -1.5), (0.9, -0.9), (1.0, -0.3), (0.8, 0.4), (0.4, 0.9), (0.35, 1.2)]
+        bulb = [(0.0, -1.6), (0.35, -1.6), (0.4, -0.9), (0.75, -0.3), (0.95, 0.3), (0.85, 0.8), (0.5, 1.15), (0.0, 1.28)]
+        for shape in (vase, bulb):
+            pts, faces = turned(shape, 20)
+            uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+            self.assertClean(faces, uv)
+            self.assertEqual(n, 3)  # 前、後、底
+            sizes = sorted(chart.count(c) for c in set(chart))
+            self.assertEqual(sizes[1], sizes[2])
+        # 瓶子：底和瓶身之間是圓角，沒有硬邊，還是要分成底、長方形的瓶身、肩膀、瓶頸
+        bottle = [(0.0, 0.0), (0.7, 0.0), (0.9, 0.03), (0.98, 0.1), (1.0, 0.2), (1.0, 1.0), (1.0, 2.0), (1.0, 3.0), (0.95, 3.2), (0.7, 3.5), (0.45, 3.75), (0.35, 3.95), (0.33, 4.2), (0.33, 4.8)]
+        pts, faces = turned(bottle, 32)
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertLessEqual(n, 4)
+        self.assertLess(mean, 1.03)
+        side = [c for c, f in zip(chart, faces) if min(pts[i][1] for i in f) >= 0.2 and max(pts[i][1] for i in f) <= 3.0]
+        self.assertEqual(len(set(side)), 1)
+
+    def test_unwrap_attaches_thin_strips(self):
+        """倒角、薄邊貼在旁邊的大片上，不會自己變成一條一條。"""
+        pts, faces = beveled_box(0.02)
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertLessEqual(n, 6)
+        self.assertLess(mean, 1.01)
+        # 有洞的板子，洞壁很淺：壁貼在正面，攤進洞裡不會壓到對面
+        pts, faces = [], []
+        for y in (0.0, 0.02):
+            pts += [(x, y, z) for x, z in ((-1, -1), (1, -1), (1, 1), (-1, 1))] + [(0.5 * x, y, 0.5 * z) for x, z in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        for k in range(4):
+            j = (k + 1) % 4
+            faces += [[k, j, 4 + j, 4 + k], [8 + k, 12 + k, 12 + j, 8 + j], [k, 8 + k, 8 + j, j], [4 + k, 4 + j, 12 + j, 12 + k]]
+        uv, chart, n, mean, part = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        self.assertClean(faces, uv)
+        self.assertLessEqual(n, 4)
+        self.assertLess(mean, 1.02)
+
+    def test_unwrap_unmerged_points(self):
+        """點疊在一起但沒有合併：當成連著拆，排版時也一起動。"""
+        ball = [(0.0, -1.0)] + [(math.sin(math.pi * j / 12), -math.cos(math.pi * j / 12)) for j in range(1, 12)] + [(0.0, 1.0)]
+        pts, faces = turned(ball, 16)
+        whole = CORE.unwrap(pts, [len(f) for f in faces], [i for f in faces for i in f], 1.12)
+        loose, flat = [], []
+        for f in faces:  # 每個面各用自己的點
+            flat.append(list(range(len(loose), len(loose) + len(f))))
+            loose += [pts[i] for i in f]
+        counts, ids = [len(f) for f in flat], [i for f in flat for i in f]
+        r = CORE.unwrap(loose, counts, ids, 1.12)
+        self.assertEqual(r[2], whole[2])
+        self.assertClean(flat, r[0])
+        # Maya 裡這些點各有各的 UV 編號
+        new, n = CORE.layout(loose, counts, ids, r[0], [0] * len(flat), list(range(len(ids))), 0.005)
+        self.assertEqual(n, whole[2])
+        # 正反兩面疊在一起的葉子不能黏起來
+        leaf = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        self.assertEqual(CORE.unwrap(leaf + leaf, [4, 4], [0, 1, 2, 3, 7, 6, 5, 4], 1.12)[2], 2)
 
     def test_unwrap_dense_lattice(self):
         """很密的格柵：正面、背面各一整片，洞的側壁分開，而且算得快。"""
@@ -836,8 +905,9 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(len(uv), 4 * len(faces))
 
     def test_unwrap_slider_and_bad_meshes(self):
-        pts, faces = egg(16, 12)
+        pts, faces = critter()[:2]
         self.assertLess(self.unwrap(pts, faces, 0.0)[2], self.unwrap(pts, faces, 1.0)[2])
+        pts, faces = egg(16, 12)
         messy = [f[::-1] if k % 7 == 0 else f for k, f in enumerate(faces)] + faces[:5]  # 翻面、重複的面
         self.assertEqual(self.unwrap(pts, messy)[2], self.unwrap(pts, faces)[2])
         fin = faces + [[faces[40][0], faces[40][1], len(pts)]]  # 三個面共用一條邊
