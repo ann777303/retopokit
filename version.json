@@ -3,22 +3,22 @@
   "notes": "一鍵拆 UV 更好畫了：切的時候會看最糟的那一小塊拉多少，長條、倒角的細面不再被放大；直邊會拉直。齒輪、滾花、柱子這種小零件會接成一片，不再每一面都切開；倒角、薄邊、零星的小面會貼回旁邊的大片；球、橢圓球、花瓶、燈泡分成前後兩半，眼球正面是完整的一個圓；瓶子、罐子分成底、長方形的瓶身和肩膀；膠囊分成兩個圓頭加中間一圈，管子和杯子的壁是完整一片。棧板、籃子這種很多洞的，正面會是完整一片，側壁分開。兩萬個面以上的模型快了約四分之一，時間不夠也不會碎成一堆小片。點沒有合併的模型也會當成連著來拆。排版改成每片朝上、模型上相連的部位排在旁邊（可以取消勾選「好畫優先」改回 Maya 的省空間排法）。另外多學了 500 個美術師拆好的模型（需要新的 Rust 加速元件，更新後請選「安裝」）",
   "native": {
     "core": 8,
-    "source": "7900b5ee9f04a94b84fb6fd854d690563e26795fdc45813905c6941c52609bdc",
+    "source": "0567d2b690165ee7c51c61f01d6914bd6147769b20a00e03019fbbc78ecc091e",
     "files": {
       "linux64": {
         "path": "native/bin/retopokit_core_v8_linux64.so",
-        "sha256": "c9d0dda259107827af881a53e0457973cdb8a1dec37e9fb0c6c46f5794279f54",
-        "size": 6377320
+        "sha256": "2a91cd72f55231e79703c775c054faef7b8441d4187675dc7143319e72f4b7d5",
+        "size": 6377752
       },
       "macos": {
         "path": "native/bin/retopokit_core_v8_macos.dylib",
-        "sha256": "e3dcb0ec929e68c7717de9ff3cf2e9905235b943f27be0b31e957cb00eb4b34d",
+        "sha256": "22361187d32bf58c62ab3b345913a3669a68fa8f8ce9817887891e22ce3f5fac",
         "size": 12130496
       },
       "win64": {
         "path": "native/bin/retopokit_core_v8_win64.dll",
-        "sha256": "a5a19259773d1445c142374ff1b9eedbaeb1ca83bc2588da9fbbcbdcc669a6c2",
-        "size": 6822912
+        "sha256": "f6cd16fe74720c36269010e2b6783f8f4f42f647a91da8100a13b24ca24ba7a9",
+        "size": 6823936
       }
     }
   }
