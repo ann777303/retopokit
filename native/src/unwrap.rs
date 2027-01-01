@@ -610,7 +610,7 @@ impl<'a> Work<'a> {
                     if let Some(at) = spread(m, faces) {
                         let r = self.solve(faces, Some(&|c: u32| at[&m.v[c as usize]]), &Effort { net: true, ..self.effort(goal) });
                         // 擠得有點多，而且有大片側壁可以分出去的，就先分
-                        if let Some((uv, q)) = r.filter(|r| r.1.mean <= accept || r.1.mean < knob("NET", 1.4) && layers(m, faces).is_none()) {
+                        if let Some((uv, q)) = r.filter(|r| r.1.mean <= accept || r.1.mean < knob("NET", 1.45) && layers(m, faces).is_none()) {
                             let slot = self.charts.len() as u32;
                             self.charts.push(None);
                             self.put(slot, faces.to_vec(), &uv, q);
